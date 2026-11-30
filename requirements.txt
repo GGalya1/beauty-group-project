@@ -1,0 +1,4 @@
+vosk>=0.3.45          # listener: offline speech recognition
+sounddevice>=0.4.6    # listener: microphones
+vaderSentiment>=3.3.2 # bridge: word strength (positive / negative)
+# The NRC Emotion Lexicon is downloaded automatically on the first start (it may not be redistributed).

@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Word Bubbles</title>
+<style>
+  :root {
+    --bg-1: #0c0e14;
+    --bg-2: #161a24;
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-1);
+    cursor: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(ellipse at 50% 50%, var(--bg-2) 0%, var(--bg-1) 70%);
+  }
+  .bubble {
+    position: absolute;
+    left: 0;
+    top: 0;
+    white-space: nowrap;
+    padding: 0.42em 0.95em 0.5em;
+    border-radius: 999px;
+    font-family: "Inter", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    line-height: 1.1;
+    opacity: 0;
+    transform-origin: 50% 50%;
+    will-change: transform, opacity;
+    box-sizing: border-box;
+  }
+
+  /* ---------- Bubble styles (one class per Style enum value) ---------- */
+  .s-aggressive {
+    background: #e63946;
+    color: #fff;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    border-radius: 0.22em;
+    box-shadow: 0 0 0.9em rgba(230, 57, 70, 0.55);
+  }
+  .s-negative {
+    background: #2e2540;
+    color: #d6c6f2;
+    font-weight: 600;
+    border: 2px solid #6b4f9a;
+    border-radius: 0.45em;
+  }
+  .s-sad {
+    background: #1d3550;
+    color: #a9c9ec;
+    font-weight: 400;
+    font-style: italic;
+    border-radius: 0.8em;
+  }
+  .s-neutral {
+    background: #262a33;
+    color: #e4e6eb;
+    font-weight: 500;
+    border: 1px solid #3c424f;
+  }
+  .s-friendly {
+    background: #2a9d8f;
+    color: #fff;
+    font-weight: 600;
+    box-shadow: 0 0 0.7em rgba(42, 157, 143, 0.4);
+  }
+  .s-positive {
+    background: #ffc857;
+    color: #3b2a00;
+    font-weight: 700;
+    box-shadow: 0 0 0.9em rgba(255, 200, 87, 0.5);
+  }
+
+  /* ---------- Debug panel (toggled with the D key) ---------- */
+  body.debug { cursor: default; }
+  #debug {
+    position: fixed;
+    top: 16px;
+    right: 16px;
+    z-index: 2147483647;
+    width: 280px;
+    padding: 16px;
+    box-sizing: border-box;
+    border-radius: 14px;
+    background: rgba(18, 21, 29, 0.92);
+    border: 1px solid #2f3542;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+    color: #e4e6eb;
+    font: 13px/1.4 "Inter", "Segoe UI", Roboto, Arial, sans-serif;
+    user-select: none;
+    display: none;
+  }
+  body.debug #debug { display: block; }
+  #debug h3 {
+    margin: 0 0 12px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #8b93a5;
+    display: flex;
+    justify-content: space-between;
+  }
+  #debug h3 kbd {
+    font: inherit;
+    color: #5f6778;
+    letter-spacing: 0;
+    text-transform: none;
+  }
+  #debug .label {
+    color: #8b93a5;
+    font-size: 12px;
+    margin: 14px 0 6px;
+    display: flex;
+    justify-content: space-between;
+  }
+  #debug .styles {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  #debug button {
+    font: inherit;
+    font-weight: 600;
+    padding: 8px 6px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: filter 0.15s, transform 0.05s;
+  }
+  #debug button:hover { filter: brightness(1.15); }
+  #debug button:active { transform: scale(0.97); }
+  #debug input[type=range] { width: 100%; accent-color: #8b93a5; }
+  #debug .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+  }
+  #debug .row label { flex: 1; cursor: pointer; }
+  #debug input[type=checkbox] { width: 16px; height: 16px; accent-color: #2a9d8f; cursor: pointer; }
+  #debug input[type=number] {
+    width: 64px;
+    font: inherit;
+    padding: 5px 6px;
+    border-radius: 6px;
+    border: 1px solid #3c424f;
+    background: #0f1218;
+    color: #e4e6eb;
+  }
+  #debug input[type=number]:disabled { opacity: 0.4; }
+  #debug .reset {
+    width: 100%;
+    margin-top: 16px;
+    background: transparent;
+    border-color: #3c424f;
+    color: #e4e6eb;
+  }
+  #debug .stat { margin-top: 10px; font-size: 11px; color: #5f6778; text-align: center; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+
+<div id="debug">
+  <h3>Debug <kbd>Press D to hide</kbd></h3>
+  <div class="label" style="margin-top:0">Spawn bubble</div>
+  <div class="styles" id="dbg-styles"></div>
+
+  <div class="label"><span>Size of next bubble</span><span id="dbg-size-val">32 px</span></div>
+  <input type="range" id="dbg-size" min="10" max="160" step="1" value="32">
+
+  <div class="row">
+    <input type="checkbox" id="dbg-fade">
+    <label for="dbg-fade">Bubbles disappearing</label>
+    <input type="number" id="dbg-fade-sec" min="1" max="600" step="1" value="10" disabled>
+    <span>s</span>
+  </div>
+
+  <button class="reset" id="dbg-reset">Reset</button>
+  <div class="stat" id="dbg-stat">0 bubbles</div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  /* =====================================================================
+   *  PUBLIC API
+   *    addWord(word: string, style: Style, size: number) -> id | null
+   *    WordBubbles.clear()
+   *    WordBubbles.setLifetime(seconds)   // 0 = bubbles never disappear on their own
+   *    Style.AGGRESSIVE | NEGATIVE | SAD | NEUTRAL | FRIENDLY | POSITIVE
+   *    Size.SMALL | MEDIUM | LARGE | HUGE   (or any number = font size in px)
+   * ===================================================================== */
+
+  const Style = Object.freeze({
+    AGGRESSIVE: 'AGGRESSIVE',
+    NEGATIVE:   'NEGATIVE',
+    SAD:        'SAD',
+    NEUTRAL:    'NEUTRAL',
+    FRIENDLY:   'FRIENDLY',
+    POSITIVE:   'POSITIVE',
+  });
+  // Style names are case-insensitive; these common misspellings are accepted too
+  const ALIASES = { AGGRESIVE: 'AGGRESSIVE', FRENDLY: 'FRIENDLY' };
+
+  const Size = Object.freeze({ SMALL: 20, MEDIUM: 32, LARGE: 48, HUGE: 72 });
+
+  const CONFIG = {
+    gap: 16,           // minimum empty space between bubbles, px
+    margin: 28,        // distance from the screen edges, px
+    pull: 0.12,        // how strongly older bubbles drift toward the center on each re-layout (0..1)
+    searchStep: 8,     // step of the free-spot search, px
+    smoothing: 0.12,   // how smoothly bubbles move to their new place (0..1)
+    growMs: 650,       // appear animation, ms
+    fadeMs: 450,       // disappear animation, ms
+    floatAmp: 2.5,     // gentle idle floating, px (keep below gap / 2)
+    minFont: 10,
+    maxFont: 200,
+    lifetimeMs: 0,     // 0 = bubbles stay until pushed out; otherwise they disappear after this many ms
+  };
+
+  const stage = document.getElementById('stage');
+  const bubbles = [];
+  let W = innerWidth, H = innerHeight;
+  let nextId = 1;
+
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
+  const easeOutBack = t => { const c1 = 1.2, c3 = c1 + 1; return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2); };
+
+  let resizeTimer = 0;
+  addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { W = innerWidth; H = innerHeight; layout(); }, 150);
+  });
+  addEventListener('contextmenu', e => e.preventDefault());
+
+  function normalizeStyle(style) {
+    const key = String(style ?? Style.NEUTRAL).trim().toUpperCase();
+    const k = ALIASES[key] || key;
+    return Style[k] ? k : Style.NEUTRAL;
+  }
+
+  const alive = () => bubbles.filter(b => !b.dying);
+  const area = b => b.w * b.h;
+
+  // "Smallest" = smaller font size, then smaller area, then older
+  function smallestOf(list) {
+    return [...list].sort((a, b) =>
+      (a.size - b.size) || (area(a) - area(b)) || (a.born - b.born)
+    )[0] || null;
+  }
+
+  function removeBubble(b) {
+    if (b && !b.dying) b.dying = performance.now();
+  }
+
+  /* ------------------------------- Layout -------------------------------
+   * On every change, target positions for all live bubbles are recomputed:
+   *  - the newest bubble goes to the center;
+   *  - every other bubble goes to the free spot closest to where it was
+   *    (pulled slightly toward the center).
+   * Overlap is checked exactly, including CONFIG.gap.
+   *
+   * Greedy placement can fail even when a valid arrangement exists
+   * (e.g. a big bubble whose old spot got taken), so several placement
+   * strategies are tried. Only if ALL of them fail is the smallest bubble
+   * (never the newest one) removed, and the layout is tried again.
+   * ------------------------------------------------------------------- */
+
+  function collides(b, x, y, placed) {
+    const g = CONFIG.gap;
+    for (const o of placed) {
+      if (Math.abs(x - o.x) < (b.w + o.w) / 2 + g &&
+          Math.abs(y - o.y) < (b.h + o.h) / 2 + g) return true;
+    }
+    return false;
+  }
+
+  // Finds the free position closest to (px, py) for bubble b.
+  // `placed` = [{x, y, w, h}] of bubbles already positioned in this pass.
+  function findSpot(b, px, py, placed) {
+    const m = CONFIG.margin, g = CONFIG.gap, eps = 0.5;
+    const minX = m + b.w / 2, maxX = W - m - b.w / 2;
+    const minY = m + b.h / 2, maxY = H - m - b.h / 2;
+    if (minX > maxX || minY > maxY) return null;
+
+    px = clamp(px, minX, maxX);
+    py = clamp(py, minY, maxY);
+    if (!collides(b, px, py, placed)) return { x: px, y: py };
+
+    const ax = clamp(W / H, 1, 2);   // on wide screens prefer spreading horizontally
+    const dist = (x, y) => Math.hypot((x - px) / ax, y - py);
+    let best = null, bestD = Infinity;
+    const consider = (x, y) => {
+      // Candidates are clamped into the screen instead of being discarded:
+      // this lets big bubbles use narrow strips along the edges.
+      x = clamp(x, minX, maxX);
+      y = clamp(y, minY, maxY);
+      const d = dist(x, y);
+      if (d < bestD && !collides(b, x, y, placed)) { best = { x, y }; bestD = d; }
+    };
+
+    // 1) "Contact" candidates: touching each placed bubble on every side.
+    //    These find tight gaps exactly, which a sampled search can step over.
+    for (const o of placed) {
+      const sx = (o.w + b.w) / 2 + g + eps;
+      const sy = (o.h + b.h) / 2 + g + eps;
+      const alignY = [py, o.y, o.y - (o.h - b.h) / 2, o.y + (o.h - b.h) / 2];
+      const alignX = [px, o.x, o.x - (o.w - b.w) / 2, o.x + (o.w - b.w) / 2];
+      for (const y of alignY) { consider(o.x - sx, y); consider(o.x + sx, y); }
+      for (const x of alignX) { consider(x, o.y - sy); consider(x, o.y + sy); }
+    }
+
+    // 2) Spiral search around the preferred point, only as far as it can still beat (1).
+    //    It gets sparser with distance: exact tight spots are already covered by (1).
+    const step = CONFIG.searchStep;
+    const maxR = Math.min(bestD, Math.hypot(W / ax, H));
+    for (let r = step; r < maxR; r += step * (1 + r / 400)) {
+      const n = Math.max(8, Math.ceil((2 * Math.PI * r) / (step * (1 + r / 200))));
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * 2 * Math.PI;
+        consider(px + Math.cos(a) * r * ax, py + Math.sin(a) * r);
+      }
+      if (best && bestD <= r) break;
+    }
+    return best;
+  }
+
+  // Places bubbles in the given order; returns Map(bubble -> {x, y}) or null if one doesn't fit
+  function tryPlace(order, preferred) {
+    const placed = [];
+    const targets = new Map();
+    for (const b of order) {
+      const p = preferred(b);
+      const spot = findSpot(b, p.x, p.y, placed);
+      if (!spot) return null;
+      targets.set(b, spot);
+      placed.push({ x: spot.x, y: spot.y, w: b.w, h: b.h });
+    }
+    return targets;
+  }
+
+  function layout() {
+    const cx = W / 2, cy = H / 2;
+    for (let attempt = 0; attempt < 500; attempt++) {
+      const byAge = alive().sort((a, b) => b.born - a.born);   // newest first
+      if (!byAge.length) return;
+      const newest = byAge[0];
+      const rest = byAge.slice(1);
+      const bySize = [...rest].sort((a, b) => area(b) - area(a));
+
+      const remembered = b => b === newest
+        ? { x: cx, y: cy }
+        : { x: b.tx + (cx - b.tx) * CONFIG.pull, y: b.ty + (cy - b.ty) * CONFIG.pull };
+      const center = () => ({ x: cx, y: cy });
+
+      // Quick check: if the bubbles' total area (with gaps) exceeds the screen,
+      // no arrangement can exist, so skip straight to removing the smallest.
+      const g = CONFIG.gap, m = CONFIG.margin;
+      const needed = byAge.reduce((s, b) => s + (b.w + g) * (b.h + g), 0);
+      const available = (W - 2 * m + g) * (H - 2 * m + g);
+
+      const targets = needed <= available && (
+        // A: newest in the center, others close to where they were (keeps the scene stable)
+        tryPlace([newest, ...rest], remembered) ||
+        // B: same, but big bubbles get their spot before small ones
+        tryPlace([newest, ...bySize], remembered) ||
+        // C: big ones first, newest still centered
+        tryPlace([...[newest, ...rest].sort((a, b) => area(b) - area(a))], remembered) ||
+        // D: fresh compact packing from the center, biggest first
+        tryPlace([newest, ...rest].sort((a, b) => area(b) - area(a)), center));
+
+      if (targets) {
+        // Center the whole cloud (a rigid shift cannot create overlaps)
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const [b, p] of targets) {
+          x0 = Math.min(x0, p.x - b.w / 2); x1 = Math.max(x1, p.x + b.w / 2);
+          y0 = Math.min(y0, p.y - b.h / 2); y1 = Math.max(y1, p.y + b.h / 2);
+        }
+        const sx = clamp(cx - (x0 + x1) / 2, m - x0, W - m - x1);
+        const sy = clamp(cy - (y0 + y1) / 2, m - y0, H - m - y1);
+        for (const [b, p] of targets) { b.tx = p.x + sx; b.ty = p.y + sy; }
+        return;
+      }
+
+      // Nothing fits: remove the smallest existing bubble (never the new one) and retry
+      if (!rest.length) return;
+      removeBubble(smallestOf(rest));
+    }
+  }
+
+  function addWord(word, style = Style.NEUTRAL, size = Size.MEDIUM) {
+    const text = String(word ?? '').trim();
+    if (!text) return null;
+
+    const st = normalizeStyle(style);
+    let fs = clamp(Number(size) || Size.MEDIUM, CONFIG.minFont, CONFIG.maxFont);
+
+    const el = document.createElement('div');
+    el.className = 'bubble s-' + st.toLowerCase();
+    el.textContent = text;
+    el.style.fontSize = fs + 'px';
+    el.style.zIndex = String(nextId);
+    stage.appendChild(el);
+    let w = el.offsetWidth, h = el.offsetHeight;
+
+    // A word too big for the screen is scaled down to fit
+    const k = Math.min(1, (W - 2 * CONFIG.margin) / w, (H - 2 * CONFIG.margin) / h);
+    if (k < 1) {
+      fs = Math.max(CONFIG.minFont, fs * k * 0.98);
+      el.style.fontSize = fs + 'px';
+      w = el.offsetWidth; h = el.offsetHeight;
+    }
+
+    const b = { id: nextId++, el, word: text, style: st, size: fs, w, h,
+                tx: W / 2, ty: H / 2, dx: W / 2, dy: H / 2,
+                born: performance.now(), dying: 0, phase: Math.random() * 6.283 };
+    bubbles.push(b);
+    layout();
+    return b.id;
+  }
+
+  function clear() {
+    bubbles.forEach(removeBubble);
+  }
+
+  // seconds > 0: bubbles disappear that many seconds after appearing; 0/null: never
+  function setLifetime(seconds) {
+    const sec = Number(seconds);
+    CONFIG.lifetimeMs = sec > 0 ? sec * 1000 : 0;
+  }
+
+  /* ------------------------------ Rendering ------------------------------ */
+
+  function render(now) {
+    // Lifetime expiry
+    if (CONFIG.lifetimeMs > 0) {
+      let expired = false;
+      for (const b of bubbles) {
+        if (!b.dying && now - b.born > CONFIG.lifetimeMs) { removeBubble(b); expired = true; }
+      }
+      if (expired) layout();
+    }
+
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const b = bubbles[i];
+      b.dx += (b.tx - b.dx) * CONFIG.smoothing;
+      b.dy += (b.ty - b.dy) * CONFIG.smoothing;
+
+      const t = clamp((now - b.born) / CONFIG.growMs, 0, 1);
+      let s = (b.style === Style.POSITIVE || b.style === Style.FRIENDLY) ? easeOutBack(t) : easeOutCubic(t);
+      let op = Math.min(1, t * 2);
+      const shake = (b.style === Style.AGGRESSIVE && t < 1) ? Math.sin(t * 50) * 6 * (1 - t) : 0;
+      // Gentle floating; amplitude is below gap / 2, so it never causes overlap
+      const fa = CONFIG.floatAmp, ft = now / 1000;
+      const fx = Math.sin(ft * 0.7 + b.phase) * fa;
+      const fy = Math.cos(ft * 0.9 + b.phase * 1.3) * fa;
+
+      if (b.dying) {
+        const k = clamp((now - b.dying) / CONFIG.fadeMs, 0, 1);
+        s *= 1 - 0.4 * easeOutCubic(k);
+        op *= 1 - k;
+        if (k >= 1) { b.el.remove(); bubbles.splice(i, 1); continue; }
+      }
+
+      b.el.style.opacity = op.toFixed(3);
+      b.el.style.transform =
+        `translate(${(b.dx - b.w / 2 + shake + fx).toFixed(2)}px, ${(b.dy - b.h / 2 + fy).toFixed(2)}px) scale(${s.toFixed(4)})`;
+    }
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+
+  /* -------------------------------- Exports ------------------------------- */
+
+  window.Style = Style;
+  window.Size = Size;
+  window.addWord = addWord;
+  window.WordBubbles = { addWord, clear, setLifetime, Style, Size, config: CONFIG,
+                         get count() { return alive().length; } };
+
+  /* ----------------------------- Random words ----------------------------- */
+
+  const WORDS = {
+    AGGRESSIVE: ['stop', 'never', 'shut up', 'stupid', 'hate', 'wrong', 'enough', 'ridiculous'],
+    NEGATIVE:   ['bad', 'boring', 'annoying', 'problem', 'awful', 'no', 'worse', 'difficult'],
+    SAD:        ['alone', 'sorry', 'miss', 'tired', 'lost', 'unfortunately', 'goodbye'],
+    NEUTRAL:    ['maybe', 'okay', 'think', 'weekend', 'actually', 'today', 'well', 'probably'],
+    FRIENDLY:   ['thanks', 'please', 'sure', 'nice', 'agree', 'together', 'welcome'],
+    POSITIVE:   ['amazing', 'love', 'great', 'awesome', 'happy', 'wonderful', 'yes', 'fantastic'],
+  };
+  const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+
+  /* ----------------------- Debug panel (D key) ----------------------- */
+
+  (function setupDebug() {
+    const stylesBox = document.getElementById('dbg-styles');
+    const sizeIn = document.getElementById('dbg-size');
+    const sizeVal = document.getElementById('dbg-size-val');
+    const fadeChk = document.getElementById('dbg-fade');
+    const fadeSec = document.getElementById('dbg-fade-sec');
+    const resetBtn = document.getElementById('dbg-reset');
+    const stat = document.getElementById('dbg-stat');
+
+    // One button per style, colored like the bubble itself (colors read from the CSS class)
+    for (const st of Object.keys(Style)) {
+      const btn = document.createElement('button');
+      btn.textContent = st;
+      const probe = document.createElement('div');
+      probe.className = 's-' + st.toLowerCase();
+      probe.style.display = 'none';
+      document.body.appendChild(probe);
+      const cs = getComputedStyle(probe);
+      btn.style.background = cs.backgroundColor;
+      btn.style.color = cs.color;
+      btn.style.borderColor = cs.borderTopWidth !== '0px' ? cs.borderTopColor : 'transparent';
+      probe.remove();
+      btn.addEventListener('click', () => addWord(pick(WORDS[st]), st, Number(sizeIn.value)));
+      stylesBox.appendChild(btn);
+    }
+
+    const showSize = () => { sizeVal.textContent = sizeIn.value + ' px'; };
+    sizeIn.addEventListener('input', showSize);
+    showSize();
+
+    const applyFade = () => {
+      fadeSec.disabled = !fadeChk.checked;
+      setLifetime(fadeChk.checked ? Math.max(1, Number(fadeSec.value) || 1) : 0);
+    };
+    fadeChk.addEventListener('change', applyFade);
+    fadeSec.addEventListener('input', applyFade);
+
+    resetBtn.addEventListener('click', clear);
+
+    // D key, matched by physical key code so it works with any keyboard layout
+    addEventListener('keydown', e => {
+      if (e.code !== 'KeyD' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      if (e.target instanceof HTMLInputElement && e.target.type === 'number') return;
+      document.body.classList.toggle('debug');
+    });
+
+    setInterval(() => {
+      if (!document.body.classList.contains('debug')) return;
+      const n = alive().length;
+      stat.textContent = n + (n === 1 ? ' bubble' : ' bubbles');
+    }, 250);
+  })();
+
+  /* ---------------- Optional: demo mode and WebSocket input ----------------
+   *  index.html?demo          — a random word every 1.2 s
+   *  index.html?demo=500      — every 500 ms
+   *  index.html?ws=ws://localhost:8765
+   *      — receive JSON {"word":"...","style":"FRIENDLY","size":40}
+   *        (or an array of such objects) from an external program
+   *      — control messages: {"cmd":"clear"}, {"cmd":"lifetime","seconds":10}
+   *  When the page is opened from the bridge itself (http://localhost:8765)
+   *  it connects to the bridge automatically, no ?ws= needed.
+   * ------------------------------------------------------------------------ */
+
+  const params = new URLSearchParams(location.search);
+
+  if (params.has('demo')) {
+    const SIZES = [16, 20, 24, 28, 32, 40, 48, 64, 80];
+    const interval = Number(params.get('demo')) || 1200;
+    setInterval(() => {
+      const st = pick(Object.keys(WORDS));
+      addWord(pick(WORDS[st]), st, pick(SIZES));
+    }, interval);
+  }
+
+  const wsUrl = params.get('ws') ||
+    (location.protocol === 'http:' && !params.has('demo') ? `ws://${location.host}` : null);
+  const handle = m => {
+    if (!m || typeof m !== 'object') return;
+    if (m.cmd === 'clear') clear();
+    else if (m.cmd === 'lifetime') setLifetime(m.seconds);
+    else addWord(m.word, m.style, m.size);
+  };
+  if (wsUrl) {
+    const connect = () => {
+      let ws;
+      try { ws = new WebSocket(wsUrl); } catch (e) { setTimeout(connect, 2000); return; }
+      ws.onmessage = ev => {
+        try {
+          const data = JSON.parse(ev.data);
+          (Array.isArray(data) ? data : [data]).forEach(handle);
+        } catch (e) { console.warn('Bad message:', ev.data); }
+      };
+      ws.onclose = () => setTimeout(connect, 2000);
+    };
+    connect();
+  }
+})();
+</script>
+</body>
+</html>

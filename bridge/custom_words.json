@@ -1,0 +1,41 @@
+{
+  "_help": [
+    "Your own words. They always win over VADER and NRC. Edit freely, then restart the bridge.",
+    "words.<STYLE>.<word or phrase> = strength, same scale as VADER: 1 = mild ... 4 = very strong.",
+    "Longer phrases win: 'no problem' is matched before 'problem'.",
+    "ignore: words that VADER rates but that are mostly fillers in speech ('like', 'kind of', 'pretty good').",
+    "Test changes without microphones:  python analyzer.py \"your sentence here\""
+  ],
+
+  "ignore": [
+    "like", "kind", "pretty", "well", "yeah", "yes", "no", "ok", "okay", "true", "fine",
+    "please", "god", "lol", "matter", "free", "want", "play", "sure"
+  ],
+
+  "words": {
+    "AGGRESSIVE": {
+      "shut up": 3.5, "stupid": 2.5, "idiot": 3, "idiots": 3, "dumb": 2.5, "moron": 3.5, "loser": 3,
+      "pathetic": 3, "liar": 3, "screw you": 3.5, "fuck you": 4, "fuck off": 4, "piss off": 3.5,
+      "get lost": 3, "go away": 2.5, "how dare you": 3.5, "leave me alone": 3, "stop it": 2.5,
+      "stop talking": 3, "bullshit": 3
+    },
+    "NEGATIVE": {
+      "don't like": 2, "do not like": 2, "didn't like": 2, "i don't care": 2, "not again": 2,
+      "i disagree": 2, "that's wrong": 2, "whatever": 1.5, "boring": 2, "annoying": 2, "weird": 1.5
+    },
+    "SAD": {
+      "sorry": 1.5, "i'm sorry": 2, "miss you": 2.5, "i miss": 2, "unfortunately": 1.5, "lonely": 2.5
+    },
+    "NEUTRAL": {
+      "honestly": 1, "seriously": 1.2
+    },
+    "FRIENDLY": {
+      "thank you": 2.5, "thanks": 2, "no problem": 2, "no worries": 2, "you're right": 2.5,
+      "good idea": 2.5, "i agree": 2, "of course": 1.5, "don't worry": 2, "i like": 1.8,
+      "nice": 1.8, "well done": 2.5, "good job": 2.5, "exactly": 1.5, "fair enough": 1.5, "welcome": 2
+    },
+    "POSITIVE": {
+      "love it": 3, "can't wait": 2.5, "so cool": 2.5
+    }
+  }
+}

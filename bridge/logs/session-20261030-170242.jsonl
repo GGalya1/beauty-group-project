@@ -1,0 +1,2 @@
+{"time": "2026-10-30T17:02:42.022", "event": "start", "mode": "live", "listener": "ws://localhost:8766", "custom_words": "D:\\Файлы\\Поездка Германия (Артурик)\\Dokuments\\Studium\\WiSe 26-27\\Hands On HCI\\word-bubbles\\word-bubbles\\bridge\\custom_words.json", "vader_words": 7506, "nrc_words": 14154, "settings": {"min_strength": 1.0, "max_words": 3, "cooldown": 5.0, "size_scale": 1.0, "lookahead": 2, "min_word_conf": 0.5}}
+{"time": "2026-10-30T17:03:39.914", "event": "stop"}

@@ -1,0 +1,18 @@
+{
+  "mics": {
+    "A": {
+      "name": "Microsoft Sound Mapper - Input",
+      "hostapi": "MME"
+    },
+    "B": {
+      "name": "Microphone (Realtek(R) Audio)",
+      "hostapi": "MME"
+    }
+  },
+  "calibration": null,
+  "screens": 2,
+  "listener_args": [],
+  "bridge_args": [],
+  "display_port": 8765,
+  "listener_port": 8766
+}

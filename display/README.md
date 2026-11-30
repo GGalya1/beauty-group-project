@@ -1,0 +1,169 @@
+# Module 1 — Display (word bubble website)
+
+> **The code of this module was written 100% with AI** (Claude Opus 4.8, Anthropic).
+> Please review it yourself before using it in the study.
+
+A single HTML page (`interface.html`) that shows words as "bubbles" on a dark background.
+The page **only displays**: it does not listen to the microphone, does not analyse text and requires nothing from the participants.
+Words are sent to it by another program (module 3) over WebSocket, or can be added by hand through the debug panel.
+
+---
+
+## What it can do
+
+- **Show a word or short phrase** in one of 6 styles and in any size (font size in pixels).
+- **Lay out bubbles without overlaps.** A new word appears in the centre; the others glide to the nearest free spot.
+- **Free up space automatically.** When the screen is full, the smallest bubble disappears (never the newest word).
+- **Remove bubbles after a timeout** (optional), e.g. 10 seconds after they appeared.
+- **Animate each style differently:** aggressive words shake when they appear, positive and friendly words bounce.
+- **Receive words over WebSocket** from an external program and reconnect on its own if the connection drops.
+- **Demo mode:** random words to check the look without the other modules.
+- **Debug panel** (press **D**): add a word of any style and size, enable disappearing, clear the screen.
+- **Work completely offline:** no external fonts, libraries or servers are needed.
+
+## What it cannot do (and is not meant to)
+
+- It does not recognise speech or choose words — that is modules 2 and 3.
+- It does not decide a word's style or size — it shows exactly what it receives.
+- It keeps no history: closing or reloading the page removes all bubbles. Logging is done by the other modules.
+- It does not synchronise screens. Two open pages receive the same words, but on monitors with different resolutions
+  the **arrangement** of the bubbles may differ.
+- It does not wrap long text onto several lines: a word wider than the screen is scaled down to fit.
+- It has no access control: anyone who can connect to the WebSocket address can send words.
+- It is not meant for interaction: the cursor is hidden, text selection and right-click are disabled.
+
+---
+
+## What it consists of
+
+Everything is in one file, `interface.html`:
+
+| Part | What it does |
+|---|---|
+| CSS: `.bubble` and `.s-aggressive` … `.s-positive` | Bubble appearance, one class per style |
+| `addWord()` | Creates a bubble, measures it and starts the layout |
+| `layout()`, `findSpot()`, `tryPlace()` | Overlap-free layout (details below) |
+| `render()` | Per-frame animation: smooth movement, appearing, disappearing, gentle floating |
+| Debug panel | Buttons and settings behind the D key |
+| Demo and WebSocket | Reads the `?demo` and `?ws=` parameters from the page address |
+
+### Styles
+
+| Style | Look | Appear animation |
+|---|---|---|
+| `AGGRESSIVE` | red, bold, UPPERCASE, almost square | shake |
+| `NEGATIVE` | dark purple with a border | smooth |
+| `SAD` | dark blue, italic | smooth |
+| `NEUTRAL` | grey with a thin border | smooth |
+| `FRIENDLY` | teal | bounce |
+| `POSITIVE` | yellow, bold, glowing | bounce |
+
+Style names are case-insensitive (`friendly` = `FRIENDLY`). The misspellings `AGGRESIVE` and `FRENDLY` are accepted too.
+An unknown style is shown as `NEUTRAL`.
+
+### Size
+
+The size is the font size in pixels, from 10 to 200 (values outside are clamped).
+If the size is missing or not a number, 32 is used. In JavaScript there are shortcuts:
+`Size.SMALL` (20), `Size.MEDIUM` (32), `Size.LARGE` (48), `Size.HUGE` (72).
+
+### How the layout works
+
+On every change (new word, a bubble disappearing, window resize) all positions are recalculated:
+
+1. The newest word is placed in the centre of the screen.
+2. Every other word looks for a free spot as close as possible to where it was, with a slight pull towards the centre.
+   This keeps the picture stable, so bubbles do not jump around.
+3. There is always a gap between bubbles (16 px) and a margin to the screen edges (28 px).
+4. If this does not work out, three more strategies are tried (big words first, compact packing from the centre).
+5. If nothing works, the smallest bubble is removed and everything is tried again.
+
+---
+
+## How to use it
+
+### Opening the page
+
+No server is needed: just open the page in a browser (Chrome, Edge, Firefox).
+For the experiment press **F11** (full screen). For two monitors, open two windows, drag each one to its monitor and press F11 in both.
+
+| Address | What happens |
+|---|---|
+| `interface.html` | Empty screen. Add words via the panel (D) or the browser console |
+| `interface.html?demo` | A random word every 1.2 s |
+| `interface.html?demo=500` | A random word every 500 ms |
+| `interface.html?ws=ws://localhost:8765` | Receive words from a program at this address |
+
+> If the page is not opened as a file but served over `http://` and `?ws=` is not given, it tries to connect to `ws://`
+> on the same address. If there is no WebSocket server there, it just keeps retrying quietly.
+> To avoid surprises, always pass `?ws=` explicitly.
+
+### Debug panel (D key)
+
+- **Spawn bubble** — 6 buttons, each adds a random word of its style.
+- **Size of next bubble** — size of the next word (10–160 px).
+- **Bubbles disappearing** — make bubbles disappear after N seconds (1–600).
+- **Reset** — remove all bubbles.
+- The bottom line shows how many bubbles are on screen.
+
+While the panel is open the cursor is visible. Press D again to hide it.
+D works with any keyboard layout.
+
+### WebSocket message format
+
+The page connects to the address from `?ws=` and expects JSON. You can send one message or an array of messages.
+
+Add a word:
+```json
+{"word": "thank you", "style": "FRIENDLY", "size": 40}
+```
+
+Several words at once:
+```json
+[{"word": "great", "style": "POSITIVE", "size": 48}, {"word": "maybe", "style": "NEUTRAL", "size": 20}]
+```
+
+Commands:
+```json
+{"cmd": "clear"}
+{"cmd": "lifetime", "seconds": 10}
+```
+`lifetime` with `0` means bubbles never disappear on their own.
+
+Extra fields are ignored, so sending e.g. `"speaker": "A"` is fine.
+Empty words are ignored. Invalid JSON produces a warning in the browser console (F12) and is ignored as well.
+If the connection drops, the page reconnects every 2 seconds.
+
+### Control from the browser console (F12 → Console)
+
+```js
+addWord("hello", Style.FRIENDLY, 40);   // add a word
+WordBubbles.clear();                     // clear the screen
+WordBubbles.setLifetime(10);             // disappear after 10 s (0 = never)
+WordBubbles.count;                       // number of bubbles on screen
+WordBubbles.config.gap = 24;             // change a setting live
+```
+
+### Settings (`CONFIG` in the code)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `gap` | 16 | minimum gap between bubbles, px |
+| `margin` | 28 | distance from the screen edges, px |
+| `pull` | 0.12 | how strongly older bubbles drift to the centre (0–1) |
+| `smoothing` | 0.12 | movement smoothness (0–1, lower = smoother) |
+| `growMs` / `fadeMs` | 650 / 450 | appear / disappear duration, ms |
+| `floatAmp` | 2.5 | floating amplitude, px (keep below `gap / 2`) |
+| `minFont` / `maxFont` | 10 / 200 | font size limits |
+| `lifetimeMs` | 0 | bubble lifetime, ms (0 = forever) |
+
+Style colours are changed in the CSS classes `.s-aggressive` … `.s-positive`.
+
+---
+
+## Tips
+
+- Before the experiment, check how everything looks on the real monitors with `?demo`.
+- The `Inter` font is not bundled. If it is not installed, a system font is used (Segoe UI, Roboto, Arial).
+  To make both monitors look the same, run both windows from the same computer and browser.
+- Turn off monitor sleep and notifications for the duration of a session.

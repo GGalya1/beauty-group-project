@@ -1,0 +1,3 @@
+vosk>=0.3.45          # offline speech recognition (Kaldi)
+sounddevice>=0.4.6    # microphone input
+websockets>=12        # only for example_consumer.py over the network
