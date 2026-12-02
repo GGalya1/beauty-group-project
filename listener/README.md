@@ -2,6 +2,9 @@
 
 > **The code of this module was written 100% with AI** (Claude Opus 5.5, Anthropic).
 > Please review it yourself before using it in the study (see "Testing status" at the end).
+>
+> **Updated in December 2026** after the first test sessions — see "What changed in the December 2026 version" at the end.
+> Check every pilot session with `python report.py` (see "Checking a session").
 
 The listener records audio from the microphones, recognises English speech **offline** and emits a stream of JSON events:
 *who* said *what*, *when* (timing of every word) and *how confident* the recognition is.
@@ -83,6 +86,7 @@ Open-source licence (Apache 2.0).
 |---|---|
 | `listener.py` | The listener itself, a single file |
 | `example_consumer.py` | Example program that reads the listener's events (starting point for module 3) |
+| `report.py` | Checks a session afterwards: skipped audio, delays, why utterances were ignored, same mic twice |
 | `requirements.txt` | Dependencies |
 | `transcripts/` | Created at runtime: session transcripts |
 | `recordings/` | Created with `--record`: audio recordings |
@@ -94,7 +98,8 @@ Inside `listener.py`:
 | `MicSource` | Reads microphone audio in 100 ms blocks; picks the sample rate; notices when audio stops |
 | `FileSource`, `FileClock` | Same for WAV files; keeps several files in step so the crosstalk filter works |
 | `Channel` | One microphone = one thread: audio → Vosk → `partial` / `final` / `rejected` events; reconnecting |
-| `Levels` | Keeps the loudness of every microphone for the last 3 minutes; used to detect crosstalk |
+| `Levels` | Keeps the loudness of every microphone for the last 3 minutes; used to detect crosstalk and the same mic used twice |
+| `Vad` | Decides for every 100 ms whether the person is speaking (louder than the room noise); ends utterances after a pause |
 | `Hub` | Distributes events: WebSocket, monitoring page, stdout, transcript file |
 | `MONITOR_HTML` | The live transcript page (http://localhost:8766) |
 
@@ -226,18 +231,21 @@ The text may change with every new `partial`. `stable` is how many leading words
 {"type": "final", "speaker": "A", "utterance": "A-7", "text": "you are so stupid",
  "start": 1792948591.15, "end": 1792948593.15, "duration": 2.0, "confidence": 0.95,
  "words": [{"word": "you", "start": 1792948591.15, "end": 1792948591.65, "conf": 0.95}, "..."],
- "level_db": -17.4, "other_levels_db": {"B": -37.4}, "forced": false, "time": 1792948593.7}
+ "level_db": -17.4, "other_levels_db": {"B": -37.4}, "forced": false, "ended_by": "silence",
+ "time": 1792948593.7}
 ```
 
 | Field | Meaning |
 |---|---|
-| `text` | The whole utterance |
+| `text` | The utterance (without words that were the other person, see `dropped_words`) |
 | `start`, `end`, `duration` | When it started and ended, length in seconds |
 | `confidence` | Average confidence, 0–1 |
 | `words` | Every word with its own timing and confidence |
 | `level_db`, `other_levels_db` | Loudness of this and the other microphones during the utterance |
 | `forced` | `true` if the utterance was cut by `--max-utterance` |
-| `crosstalk` | Only present with `--keep-crosstalk`, when the utterance looks like crosstalk |
+| `ended_by` | What ended it: `silence` (pause of `--end-silence`), `recognizer` (Vosk itself), `max_length`, `audio_lost` (audio had to be skipped), `stop` |
+| `dropped_words`, `full_text` | Only when some words were the other person's voice heard through this mic: those words, and the text before removing them |
+| `crosstalk` | Only with `--keep-crosstalk`: some words look like the other person; each such word has `"crosstalk": true` |
 
 ### `rejected` — the utterance was dropped
 
@@ -245,8 +253,8 @@ Same fields as `final`, plus `reason`:
 
 | `reason` | Why |
 |---|---|
-| `crosstalk` | Another microphone was louder, so the other person was speaking |
-| `low_confidence` | Average confidence below `--min-confidence` |
+| `crosstalk` | Every word was louder on another microphone, so it was the other person speaking |
+| `low_confidence` | A short utterance (1–2 words) with average confidence below `--min-confidence` |
 | `noise` | A single "the", "um", "uh" and similar |
 | `empty` | There were `partial` events, but nothing was recognised in the end |
 
@@ -260,6 +268,8 @@ If `partial` events of this utterance were already received, the consumer should
 | `session` | Start settings; first line of the transcript |
 | `status` | Microphone state: `listening`, `error`, `reconnecting`, `stopped` |
 | `level` | Microphone levels 5 times per second, WebSocket only |
+| `stats` | Every 10 s per microphone: `lag_s` (how far recognition is behind real time), `lost_audio_s` (audio skipped because the computer was too slow, total), `noise_floor_db` |
+| `warning` | Something is wrong with the setup, e.g. `"code": "same_microphone"` |
 
 ### Reading the events from your own program
 
@@ -283,13 +293,15 @@ By default the file contains finished utterances, dropped utterances and status 
 
 | Problem | What the listener does | Setting |
 |---|---|---|
-| Mic B hears person A speaking | Compares the average loudness of all microphones during the utterance. If another microphone was louder by more than the margin, the utterance counts as crosstalk | `--crosstalk-margin 3` (dB); `--keep-crosstalk` — only mark it, don't drop |
-| Words "recognised" from noise | Drops utterances with average confidence below the threshold and single "the/um/uh" | `--min-confidence 0.45` |
-| Never-ending utterance | Cuts it into pieces | `--max-utterance 15` (seconds) |
-| End of utterance | An utterance ends after a pause. The pause length can only be changed on newer Vosk builds | `--end-silence 0.6` |
+| Mic B hears person A speaking | Compares the loudness of all microphones **for every single word**. A word that was louder on another microphone (by more than the margin) is the other person's and is left out; the rest of the utterance is kept. So when B answers right after A, A's words stay A's and B's words stay B's | `--crosstalk-margin 3` (dB); `--keep-crosstalk` — only mark, don't drop |
+| Words "recognised" from noise | Drops short utterances (1–2 words) with average confidence below the threshold, and single "the/um/uh". Longer utterances always pass; every word has its own `conf` for module 3 | `--min-confidence 0.45` |
+| End of utterance | The listener measures the room noise of every mic and ends the utterance after `--end-silence` of the person's own silence (the other person talking does not count as "still speaking"). Vosk's own detection is slower (~1.5 s) | `--end-silence 0.6`, `--vad-margin 8` |
+| Never-ending utterance | Cut into pieces at the next short pause | `--max-utterance 15` (seconds) |
+| Computer too slow | Live previews (`partial`) are only computed while someone speaks, at most every 0.3 s, and skipped while recognition is behind. If it is still more than 5 s behind, the oldest audio is skipped in one piece; timing stays correct, a warning is printed and the loss is in `stats` | `--partial-every 0.3` |
+| Same microphone for both people | Warning in the console, on the monitor page and in the transcript after ~15 s | — |
 | Microphone unplugged | Reports `error`, reconnects every 1–10 s | — |
 
-`partial` events of utterances that look like crosstalk are not sent either, so the other person's words do not flash up even while speaking.
+In `partial` events the other person's words are left out the same way, so they do not flash up while speaking.
 
 ---
 
@@ -333,11 +345,13 @@ All models: https://alphacephei.com/vosk/models
 | `--calibrate` | off | Two mics: each person talks 6 s; prints `--offset` and `--crosstalk-margin` to use |
 | `--offset NAME=dB` | — | Level correction for one mic, from `--calibrate` |
 | `--model` / `--model-name` | lgraph | Vosk model |
-| `--min-confidence` | 0.45 | Confidence threshold |
+| `--min-confidence` | 0.45 | Confidence threshold for short (1–2 word) utterances |
 | `--crosstalk-margin` | 3.0 | Margin in dB for the crosstalk filter |
 | `--keep-crosstalk` | off | Don't drop crosstalk, only mark it |
-| `--max-utterance` | 15 | Maximum utterance length, s |
-| `--end-silence` | 0.6 | Pause that ends an utterance (if the Vosk build supports it) |
+| `--max-utterance` | 15 | Maximum utterance length, s (cut at the next pause) |
+| `--end-silence` | 0.6 | Pause that ends an utterance, s |
+| `--vad-margin` | 8 | dB above the room noise that counts as speech; `0` = leave the end of utterances to Vosk |
+| `--partial-every` | 0.3 | Seconds between live previews; larger = less CPU |
 | `--host` | 127.0.0.1 | `0.0.0.0` — allow connections from other computers |
 | `--port` | 8766 | Port for WebSocket and the monitoring page |
 | `--json` | off | Events to stdout (human-readable text goes to stderr) |
@@ -367,8 +381,25 @@ All models: https://alphacephei.com/vosk/models
 | Almost everything is marked `crosstalk` | Microphone volumes differ a lot. Run `--calibrate` (or `python start.py --calibrate`) |
 | The other person's speech gets through as own speech | Raise `--crosstalk-margin`, move the microphones closer to the mouths |
 | Normal utterances are dropped as `low_confidence` | Lower `--min-confidence`, e.g. to 0.3 |
+| `WARNING: ... audio could not be recognised in time` / words missing or very late | The computer is too slow. Plug in the charger and set Windows to "best performance", close other programs, try `--partial-every 0.6`, or the small model. Check with `python report.py` |
+| `WARNING: A and B sound exactly the same` | Both channels record one microphone. "Microsoft Sound Mapper" / "Primary Sound Capture Driver" are only other names for the default mic. Run `python start.py --setup` |
+| Words of one person come only when they stop for a long time | Room noise is high: lower `--vad-margin` (e.g. 6) or use headsets |
 | Poor recognition | Bigger model, microphone closer, less background noise |
 | `pip install vosk` finds no package | You need 64-bit Python 3.10+ |
+
+---
+
+## Checking a session
+
+After every pilot session (and ideally after every real one):
+```bash
+python report.py                                   # the newest session
+python report.py transcripts/20261118-144841.jsonl
+python report.py --all
+```
+It shows per person how many utterances and words reached module 3, why others were ignored, how much audio had to be
+skipped, how far behind real time recognition was, how long after the last word an utterance was finished,
+and warns if both channels recorded the same microphone or no calibration was used. Works with old transcripts too.
 
 ---
 
@@ -384,5 +415,31 @@ as the real Vosk and sounddevice, plus synthetic audio of two "speakers". Tested
 - WebSocket, `--json` pipe, monitoring page;
 - audio recording and transcribing files, including `--fast`.
 
-**The module has not yet been tested with the real Vosk model and real microphones.** Recognition accuracy and suitable
-thresholds (`--min-confidence`, `--crosstalk-margin`) need to be checked in a pilot session.
+December 2026 version, again in simulation (fake Vosk whose cost grows with the utterance like the real one, fake
+microphones in real time, a synthetic conversation in which B answers 0.3 s after A, a 21 s monologue, a word said
+while the other person talks, room noise):
+- all 56 words assigned to the right person (previous version: 14 words given to the wrong person,
+  A's "i love this" dropped as crosstalk);
+- end of utterance → `final` after 0.7 s instead of 1.5 s;
+- slow computer: 0 s behind real time (previous version: falling behind more and more);
+- overloaded computer: audio skipped in one piece, word times still correct (±0.1 s), warnings printed;
+- same microphone twice detected, no false warnings with two different microphones;
+- calibration, `start.py` device selection, `report.py`, and the bridge in live and final mode end to end.
+
+**Still not tested with the real Vosk model and real microphones.** Do a pilot session with `--record`, run
+`python report.py`, and if needed re-run the recording with `--file ... --fast` to try other settings.
+
+---
+
+## What changed in the December 2026 version
+
+Found in the test sessions of 30.10. and 18.11.2026 (`python report.py --all`):
+
+| Problem in the sessions | Cause | Fix |
+|---|---|---|
+| 18.11.: A and B produced the same text with the same loudness | A was "Microsoft Sound Mapper - Input", which is only another name for the default mic = B's Realtek mic | `start.py` no longer offers these names and refuses a config that uses them or one mic twice; the listener warns at runtime |
+| 18.11.: ~90 s of 4 min audio per mic never recognised, words missing and up to 30 s late | Recognition was slower than real time; the audio queue (30 s) filled up and new audio was thrown away. The timestamps then drifted, so crosstalk compared the wrong moments | Live previews computed far less often and only during speech; utterances stay short; lost audio no longer shifts the clock; one clean cut instead of many holes; warnings + `stats` |
+| 30.10.: every 6th utterance ended only at the 15 s limit; median 1.5 s from the last word to `final` | `--end-silence` had no effect (1.5 s instead of 0.6 s): the newest `vosk` on pip (0.3.45, Dec 2022) predates the function that changes Vosk's pause rules | Own pause detection based on the room noise of each mic |
+| A's words dropped / B's words given to A when B answered quickly | Crosstalk was decided for the whole utterance | Decided per word |
+| Longer utterances dropped as `low_confidence` (e.g. "this is one of his weird") | One average for the whole utterance | Only short utterances are rejected; each word keeps its own confidence for module 3 |
+| Sound cards' clocks drift apart during a session | `t0` was measured once | Re-estimated continuously |
