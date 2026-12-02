@@ -16,6 +16,19 @@ No AI model is used for the analysis — only published word lists (lexicons) an
 
 ---
 
+## Two ways to choose the words
+
+| | Lexicons (`--analyzer lexicon`, default) | Claude (`--analyzer claude`) |
+|---|---|---|
+| How | Published word lists + fixed rules (below) | Claude reads the last sentences and decides (see "Claude mode") |
+| Context, sarcasm, "like" vs "like" | no | yes, as far as the text shows it |
+| Internet | no | yes; if Claude does not answer, the lexicons are used for that sentence |
+| Same sentence → same result | always | usually, not guaranteed |
+| When words appear | while speaking (live) or after the sentence | after the sentence (+ ~1 s for the answer) |
+| Cost | free | API usage, about $0.05 per 10-minute conversation with Haiku |
+
+---
+
 ## What it can do
 
 - **Pick the meaningful words** of every sentence using two research lexicons and your own word list.
@@ -99,6 +112,9 @@ Strength 1 → 28 px, 2 → 38 px, 3 → 48 px, 4 → 58 px. `--size-scale` mult
 |---|---|
 | `bridge.py` | The module: WebSocket client to the listener, WebSocket + HTTP server for the display, decisions, log, console commands |
 | `analyzer.py` | The word analysis only (lexicons + rules), no networking. Can be run on its own to test sentences |
+| `claude_analyzer.py` | Claude mode: the request to the Claude API and the check of its answer |
+| `claude_prompt.md` | Claude's instructions: what to pick, the 6 styles, strength, sarcasm, examples |
+| `claude_api_key.txt` | Your API key (you create it; not in git) |
 | `custom_words.json` | Your own words, phrases and ignore list |
 | `lexicons/` | The NRC lexicon is downloaded here on the first start |
 | `logs/` | Created at runtime: one log file per session |
@@ -108,6 +124,49 @@ The NRC lexicon is **not included** in this project: its terms do not allow redi
 non-commercial research and is downloaded automatically from the author's website on the first start
 (https://saifmohammad.com/WebPages/NRC-Emotion-Lexicon.htm). If the download fails, download the zip in a browser
 and put it into `bridge/lexicons/`.
+
+---
+
+## Claude mode
+
+```bash
+python bridge.py --analyzer claude            # or in config.json:  "bridge_args": ["--analyzer", "claude"]
+python bridge.py --analyzer claude --type     # test without microphones
+python claude_analyzer.py "you are so stupid" "thank you great idea"    # test only the analysis
+```
+
+**API key (once):** create one at https://console.anthropic.com (the Claude API is paid separately from a
+Claude.ai subscription; buy a few dollars of credit). Put it into `bridge/claude_api_key.txt` (one line), or set the
+environment variable `ANTHROPIC_API_KEY`. The file is in `.gitignore`: never commit it or send it to anyone.
+
+**What happens:** for every finished sentence the bridge sends Claude the previous 6 sentences of both people
+(context) and the new one, plus the instructions in **`claude_prompt.md`**. Claude answers with up to 3 words or
+short phrases, each with style, strength 0–4, "aimed at the other person" and a short reason.
+The bridge then checks the answer:
+- a phrase that does not literally occur in what was said is **never shown** (Claude must not invent words);
+- only the 6 display styles are accepted; strength is limited to 0–4;
+- size, repetition, cooldown, max. words and unsure recognition work exactly as for lexicon words.
+
+**If Claude does not answer** within `--claude-timeout` (5 s), is overloaded or there is no internet, that sentence is
+analysed with the lexicons, and the log says so. A wrong key stops the bridge at the start with a clear message.
+
+**For the study:**
+- **Freeze `claude_prompt.md`** before the first real session. The log records its version (a hash) and the model in the
+  `start` event, so you can show that every session used the same instructions.
+- The log gets a `claude` event per sentence (Claude's raw answer, ignored items, time, tokens) and every word has
+  `source: "claude"` and Claude's `explanation`. At the end: `claude_usage` with tokens and an estimated cost.
+- Only the **text** of what was said is sent to Anthropic, never audio. Put this into the consent form and
+  check it with your supervisor.
+- Claude is not fully deterministic: the same sentence can occasionally get a different word or style.
+  Mention it in the method section.
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--analyzer lexicon\|claude` | lexicon | Who chooses the words |
+| `--claude-model` | claude-haiku-5-5 | `claude-sonnet-5-5` understands more but answers slower and costs ~20× more |
+| `--claude-prompt` | claude_prompt.md | Instructions for Claude |
+| `--claude-timeout` | 5 | Seconds to wait, then the lexicons are used |
+| `--context` | 6 | Earlier sentences sent along as context |
 
 ---
 

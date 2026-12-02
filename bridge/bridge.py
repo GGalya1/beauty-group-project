@@ -7,6 +7,8 @@ Bridge - module 3 of Word Bubbles.
     python bridge.py                      connect to the listener, serve the display
     python bridge.py --type               no listener: type sentences to test ("a: you are so stupid")
     python bridge.py --download-nrc       download the NRC lexicon once
+    python bridge.py --analyzer claude    Claude chooses the words instead of the lexicons (needs an API key,
+                                          see claude_analyzer.py); falls back to the lexicons if it does not answer
 
 Open the display on each monitor:  http://localhost:8765/?ws=ws://localhost:8765
 
@@ -30,6 +32,7 @@ import urllib.parse
 from pathlib import Path
 
 from analyzer import Analyzer, Candidate, download_nrc, find_nrc, tokenize
+from claude_analyzer import DEFAULT_MODEL, KEY_FILE, ClaudeAnalyzer, ClaudeError, load_key, missing_key_message
 
 HERE = Path(__file__).resolve().parent
 DISPLAY_PAGE = HERE.parent / "display" / "interface.html"
@@ -174,8 +177,11 @@ class Screens:
 #  The bridge logic
 # ============================================================================
 class Bridge:
-    def __init__(self, args, analyzer: Analyzer, screens: Screens, logfile):
+    def __init__(self, args, analyzer: Analyzer, screens: Screens, logfile, claude: ClaudeAnalyzer | None = None):
         self.args, self.analyzer, self.screens, self.logfile = args, analyzer, screens, logfile
+        self.claude = claude
+        self.history: collections.deque = collections.deque(maxlen=max(0, args.context))   # (speaker, text)
+        self.claude_fail_streak = 0
         self.paused = False
         self.utts: collections.OrderedDict[str, dict] = collections.OrderedDict()
         self.mentions: dict[str, list[float]] = collections.defaultdict(list)
@@ -216,6 +222,13 @@ class Bridge:
                 toks, confs = tokenize(ev.get("text", "")), None
             self.log(event="utterance", speaker=ev.get("speaker"), utterance=ev.get("utterance"),
                      text=ev.get("text"), confidence=ev.get("confidence"))
+            if self.claude is not None and toks:
+                history = list(self.history)                 # context = everything said BEFORE this utterance
+                self.history.append((ev.get("speaker", "?"), " ".join(toks)))
+                asyncio.get_running_loop().create_task(self.process_claude(ev, toks, confs, history))
+                return
+            if toks:
+                self.history.append((ev.get("speaker", "?"), " ".join(toks)))
             self.process(ev, toks, confs, complete=True)
             self.utts.pop(ev.get("utterance"), None)
         elif kind == "rejected":
@@ -224,12 +237,48 @@ class Bridge:
                 self.log(event="note", utterance=ev.get("utterance"), reason=ev.get("reason"),
                          note="words were already shown from this utterance before it was rejected")
 
-    def process(self, ev: dict, toks: list[str], confs, complete: bool) -> None:
+    async def process_claude(self, ev: dict, toks: list[str], confs, history: list) -> None:
+        """Ask Claude in a background thread; if it fails or is too slow, use the lexicons for this utterance."""
+        uid, speaker = ev.get("utterance", "?"), ev.get("speaker", "?")
+        cands, claude = None, self.claude
+        try:
+            if claude is None:
+                raise ClaudeError("switched off after an earlier error")
+            res = await asyncio.wait_for(
+                asyncio.to_thread(claude.ask, history, speaker, " ".join(toks)), self.args.claude_timeout + 0.5)
+            cands, bad = claude.to_candidates(toks, res["words"])
+            self.claude_fail_streak = 0
+            self.log(event="claude", speaker=speaker, utterance=uid, latency=res["latency"], answer=res["words"],
+                     ignored=bad, usage=res["usage"])
+            if bad:
+                say(f"   [claude] ignored: " + ", ".join(f"{b.get('phrase', b.get('item'))!r} ({b['why']})" for b in bad))
+        except (ClaudeError, asyncio.TimeoutError) as e:
+            msg = str(e) or f"no answer within {self.args.claude_timeout} s"
+            self.claude_fail_streak += 1
+            self.log(event="claude_error", speaker=speaker, utterance=uid, error=msg, fallback="lexicon")
+            say(f"   [claude] {msg} -> lexicons used for this sentence")
+            if getattr(e, "fatal", False):
+                say("   [claude] this will not fix itself - check the key / model, then restart the bridge."
+                    " Until then the lexicons are used.")
+                self.claude = None                         # stop sending requests that cannot work
+            elif self.claude_fail_streak == 3:
+                say("   [claude] 3 failures in a row - is the internet connection working?")
+        except Exception as e:  # noqa: BLE001 - never lose an utterance because of a bug here
+            self.log(event="claude_error", speaker=speaker, utterance=uid, error=repr(e), fallback="lexicon")
+            say(f"   [claude] unexpected error {e!r} -> lexicons used for this sentence")
+        try:
+            self.process(ev, toks, confs, complete=True, cands=cands)
+        except Exception as e:  # noqa: BLE001 - a task must not die silently
+            say(f"   [bridge] could not show the words of {uid}: {type(e).__name__}: {e}")
+        self.utts.pop(uid, None)
+
+    def process(self, ev: dict, toks: list[str], confs, complete: bool, cands: list | None = None) -> None:
         uid, speaker = ev.get("utterance", "?"), ev.get("speaker", "?")
         st = self.utt(uid)
-        cands = self.analyzer.analyze(toks, complete=complete, lookahead=self.args.lookahead)
-        if complete and self.args.mode == "final":
-            cands.sort(key=lambda c: -c.strength)   # with only final results, keep the strongest words
+        if cands is None:
+            cands = self.analyzer.analyze(toks, complete=complete, lookahead=self.args.lookahead)
+            if complete and self.args.mode == "final":
+                cands.sort(key=lambda c: -c.strength)   # with only final results, keep the strongest words
         for c in cands:
             if c.key in st["shown"]:
                 continue
@@ -269,7 +318,8 @@ class Bridge:
         self.screens.send({"word": c.word, "style": c.style, "size": size, "speaker": info["speaker"]})
         self.log(event="word", **info, repeats=repeats, size=size, shown=True)
 
-        why = [f"vader {c.valence:+.1f}" if c.valence is not None else "",
+        why = [f"claude: {c.explanation}" if c.source == "claude" else "",
+               f"vader {c.valence:+.1f}" if c.valence is not None else "",
                f"nrc {'/'.join(c.emotions)}" if c.emotions else "",
                "custom" if c.source == "custom" else "",
                "negated" if c.negated else "", "intensified" if c.intensified else "",
@@ -336,8 +386,33 @@ def stdin_worker(on_line) -> None:
         pass
 
 
+def start_claude(args) -> ClaudeAnalyzer:
+    key = load_key()
+    if not key:
+        sys.exit(missing_key_message())
+    claude = ClaudeAnalyzer(key, args.claude_model, Path(args.claude_prompt), args.max_words, args.claude_timeout,
+                            args.claude_url)
+    say(f"[claude] testing {args.claude_model} ...")
+    try:
+        res = claude.ask([], "A", "thank you that was really helpful")
+        say(f"[claude] ready: answer in {res['latency']} s  (prompt {claude.prompt_file.name}, version {claude.prompt_id})")
+    except ClaudeError as e:
+        if e.fatal:
+            sys.exit(f"[claude] {e}\nCheck the key in {KEY_FILE}"
+                     f" or ANTHROPIC_API_KEY, and the model name ({args.claude_model}).")
+        say(f"[claude] WARNING: test request failed: {e}\n"
+            "         Starting anyway; every sentence Claude does not answer is analysed with the lexicons.")
+    return claude
+
+
 async def run(args) -> None:
     analyzer = Analyzer.load(Path(args.custom), Path(args.nrc) if args.nrc else None, args.min_strength)
+    claude = None
+    if args.analyzer == "claude":
+        if args.mode == "live":
+            say("[claude] Claude analyses whole sentences, so words appear when a sentence is finished (--mode final).")
+            args.mode = "final"
+        claude = await asyncio.to_thread(start_claude, args)
     screens = Screens(Path(args.page))
     server = await asyncio.start_server(screens.handle, args.host, args.port)
 
@@ -345,11 +420,15 @@ async def run(args) -> None:
     if not args.no_log:
         (HERE / "logs").mkdir(exist_ok=True)
         logfile = open(HERE / "logs" / f"session-{dt.datetime.now():%Y%m%d-%H%M%S}.jsonl", "a", encoding="utf-8")
-    bridge = Bridge(args, analyzer, screens, logfile)
+    bridge = Bridge(args, analyzer, screens, logfile, claude)
     bridge.log(event="start", mode=args.mode, listener=None if args.type else args.listener,
+               analyzer=args.analyzer, claude_model=args.claude_model if claude else None,
+               claude_prompt=str(claude.prompt_file) if claude else None,
+               claude_prompt_version=claude.prompt_id if claude else None,
                custom_words=str(analyzer.custom_path), vader_words=len(analyzer.vader), nrc_words=len(analyzer.nrc),
                settings={k: getattr(args, k) for k in ("min_strength", "max_words", "cooldown", "size_scale",
-                                                        "lookahead", "min_word_conf")})
+                                                        "lookahead", "min_word_conf", "context",
+                                                        "claude_timeout")})
 
     loop = asyncio.get_running_loop()
     threading.Thread(target=stdin_worker, daemon=True,
@@ -358,8 +437,12 @@ async def run(args) -> None:
     host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host
     say("=" * 70)
     say(f" Display (open on each monitor):  http://{host}:{args.port}/?ws=ws://{host}:{args.port}")
-    say(f" Words: VADER {len(analyzer.vader)} + NRC {len(analyzer.nrc)} + custom {len(analyzer.phrases)}"
-        f"   mode: {args.mode}")
+    if claude:
+        say(f" Words: Claude ({args.claude_model}), {args.context} earlier sentences as context;"
+            f" lexicons if it does not answer within {args.claude_timeout:g} s")
+    else:
+        say(f" Words: VADER {len(analyzer.vader)} + NRC {len(analyzer.nrc)} + custom {len(analyzer.phrases)}"
+            f"   mode: {args.mode}")
     if logfile:
         say(f" Log: {logfile.name}")
     say(" Commands: /clear  /pause  /resume  /lifetime <s>  /quit")
@@ -374,6 +457,10 @@ async def run(args) -> None:
         for t in tasks:
             t.cancel()
         server.close()
+        if claude:
+            say(f"[claude] {claude.summary()}")
+            bridge.log(event="claude_usage", requests=claude.requests, failures=claude.failures,
+                       input_tokens=claude.tokens_in, output_tokens=claude.tokens_out, cost_usd_estimate=claude.cost())
         bridge.log(event="stop")
         if logfile:
             logfile.close()
@@ -400,6 +487,15 @@ def main() -> None:
     ap.add_argument("--min-word-conf", type=float, default=0.5,
                     help="don't show a word the recogniser was unsure about (0..1)")
     ap.add_argument("--no-log", action="store_true", help="don't write logs/session-*.jsonl")
+    cl = ap.add_argument_group("Claude (--analyzer claude)")
+    cl.add_argument("--analyzer", choices=["lexicon", "claude"], default="lexicon",
+                    help="who chooses the words: the lexicons (offline, default) or Claude (online)")
+    cl.add_argument("--claude-model", default=DEFAULT_MODEL, help=f"default {DEFAULT_MODEL}")
+    cl.add_argument("--claude-prompt", default=str(HERE / "claude_prompt.md"), help="instructions for Claude")
+    cl.add_argument("--claude-timeout", type=float, default=5.0,
+                    help="seconds to wait for Claude; then the lexicons are used for that sentence")
+    cl.add_argument("--context", type=int, default=6, help="earlier sentences sent along as context")
+    cl.add_argument("--claude-url", default="https://api.anthropic.com/v1/messages", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     if args.download_nrc:

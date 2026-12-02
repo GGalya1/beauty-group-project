@@ -162,10 +162,11 @@ class Candidate:
     strength: float            # 0..~5; becomes the bubble size
     valence: float | None      # VADER value (after negation), None for custom NEUTRAL
     emotions: list[str] = field(default_factory=list)
-    source: str = "lexicon"    # "lexicon" or "custom"
+    source: str = "lexicon"    # "lexicon", "custom" or "claude"
     negated: bool = False
     intensified: bool = False
     addressed: bool = False
+    explanation: str = ""      # only from Claude: why it chose the word
 
     def as_dict(self) -> dict:
         return asdict(self)
