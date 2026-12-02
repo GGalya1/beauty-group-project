@@ -11,6 +11,7 @@ Whoever wants the transcript connects to it (WebSocket) or reads its stdout (--j
     python listener.py --mic A=1 --mic B=3 --meter     check levels / crosstalk, no recognition
     python listener.py --mic A=1 --mic B=3             listen and transcribe
     python listener.py --file A=a.wav --file B=b.wav   transcribe recordings instead of mics
+    python report.py transcripts/<session>.jsonl       check a session afterwards (lost audio, delays, ...)
 
 Live view for the experimenter:   http://localhost:8766
 Event stream for other programs:  ws://localhost:8766          (format: see README.md)
@@ -26,6 +27,7 @@ import hashlib
 import json
 import math
 import queue
+import re
 import sys
 import threading
 import time
@@ -33,12 +35,23 @@ import wave
 from array import array
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 1                 # events only got new fields / types since version 1, nothing was removed
 HERE = Path(__file__).resolve().parent
 BLOCK_S = 0.1                      # audio is processed in 100 ms blocks
 DEFAULT_MODEL = "vosk-model-en-us-0.22-lgraph"
 NOISE_WORDS = {"the", "a", "huh", "uh", "um", "hmm", "mm", "ah", "oh", "eh", "her", "and"}
 SILENCE_DB = -90.0
+MIN_SPEECH_DB = -70.0              # quieter than this is never speech, however quiet the room
+QUEUE_S = 5.0                      # audio waiting for the recogniser; if it falls further behind, the oldest is dropped
+KEEP_AFTER_DROP_S = 1.0            # ... all but the newest second: one clean cut instead of many small holes
+PARTIAL_MAX_BACKLOG_S = 0.5        # behind real time by more than this: skip the live preview, catch up first
+MAX_OVERRUN_S = 3.0                # a too long utterance is cut at the next pause, at the latest this much later
+SHORT_UTTERANCE_WORDS = 2          # --min-confidence only rejects utterances this short
+MIN_WORD_WINDOW_S = 0.12           # crosstalk check of a very short word looks at least at this much audio
+STATS_EVERY_S = 10.0
+# Windows lists the default microphone a second time under these names. Using one of them for person A and the
+# real device for person B means BOTH channels record the SAME microphone.
+ALIAS_DEVICE = re.compile(r"sound ?mapper|primary sound capture|prim(ä|ae)rer soundaufnahme", re.IGNORECASE)
 
 json_mode = False                  # --json: events go to stdout, human-readable text to stderr
 meter_mode = False                 # --meter: a level line is redrawn in place, keep messages off it
@@ -59,66 +72,165 @@ def block_db(block: bytes) -> float:
     return max(SILENCE_DB, 20 * math.log10(rms / 32768)) if rms > 0 else SILENCE_DB
 
 
+def power_mean(vals) -> float | None:
+    """Average of dB values as a power average (one loud block counts more than several quiet ones)."""
+    vals = list(vals)
+    if not vals:
+        return None
+    return 10 * math.log10(sum(10 ** (v / 10) for v in vals) / len(vals))
+
+
+def is_alias_device(name: str) -> bool:
+    return bool(ALIAS_DEVICE.search(name or ""))
+
+
 # ============================================================================
 #  Loudness history of every channel, used to tell who really spoke
 # ============================================================================
 class Levels:
+    """One value per 100 ms block and channel, for the last 3 minutes: (time of the block's middle, dB after the
+    calibration offset, raw dB). Written by the channel threads; read for crosstalk decisions and level meters."""
+
     def __init__(self):
-        self.lock = threading.Lock()
+        self.cond = threading.Condition()
         self.data: dict[str, collections.deque] = {}
+        self.active: set[str] = set()          # channels currently delivering audio
 
     def register(self, speaker: str) -> None:
-        with self.lock:
-            self.data.setdefault(speaker, collections.deque(maxlen=int(180 / BLOCK_S)))  # last 3 min
+        with self.cond:
+            self.data.setdefault(speaker, collections.deque(maxlen=int(180 / BLOCK_S)))
 
-    def add(self, speaker: str, t: float, db: float) -> None:
-        with self.lock:
-            self.data[speaker].append((t, db))
+    def add(self, speaker: str, t: float, db: float, raw: float) -> None:
+        with self.cond:
+            self.data[speaker].append((t, db, raw))
+            self.active.add(speaker)
+            self.cond.notify_all()
+
+    def close(self, speaker: str) -> None:
+        """The channel stopped (unplugged, file ended): nobody should wait for its audio."""
+        with self.cond:
+            self.active.discard(speaker)
+            self.cond.notify_all()
+
+    def _latest(self, speaker: str) -> float | None:
+        d = self.data.get(speaker)
+        return d[-1][0] if d else None
+
+    def wait_for_others(self, speaker: str, t: float, timeout: float) -> None:
+        """Wait (at most `timeout` s) until every other running channel has delivered audio up to time t,
+        so a crosstalk decision compares the same moments on all microphones."""
+        def ready():
+            return all((self._latest(s) or 0) >= t for s in self.active if s != speaker)
+        with self.cond:
+            self.cond.wait_for(ready, timeout)
+
+    def _values(self, speaker: str, t0: float, t1: float, idx: int) -> list[float]:
+        out = []
+        for item in reversed(self.data.get(speaker, ())):   # newest first: words are recent, so this stops early
+            if item[0] < t0:
+                break
+            if item[0] <= t1:
+                out.append(item[idx])
+        return out
 
     def mean_db(self, speaker: str, t0: float, t1: float) -> float | None:
-        """Average loudness (power average, in dB) of one channel between two wall-clock times."""
-        with self.lock:
-            vals = [db for t, db in self.data.get(speaker, ()) if t0 <= t <= t1]
-        if not vals:
-            return None
-        return 10 * math.log10(sum(10 ** (v / 10) for v in vals) / len(vals))
+        """Average loudness (calibrated, power average) of one channel between two wall-clock times."""
+        with self.cond:
+            vals = self._values(speaker, t0, t1, 1)
+        return power_mean(vals)
 
     def speech_levels(self, speaker: str, names: list[str], t0: float, t1: float) -> dict[str, float]:
         """Loudness of every channel during the moments `speaker` was actually talking (their loudest 40 %)."""
-        with self.lock:
-            own = [(t, db) for t, db in self.data[speaker] if t0 <= t <= t1]
-            others = {n: [(t, db) for t, db in self.data[n] if t0 - 0.2 <= t <= t1 + 0.2] for n in names}
+        with self.cond:
+            own = [(t, db) for t, db, _ in self.data[speaker] if t0 <= t <= t1]
+            others = {n: [(t, db) for t, db, _ in self.data[n] if t0 - 0.2 <= t <= t1 + 0.2] for n in names}
         if not own:
             return {n: SILENCE_DB for n in names}
         threshold = sorted(db for _, db in own)[int(len(own) * 0.6)]
         times = [t for t, db in own if db >= threshold]
-
-        def pmean(vals):
-            return 10 * math.log10(sum(10 ** (v / 10) for v in vals) / len(vals)) if vals else SILENCE_DB
-
         out = {}
         for n in names:
             series = others[n]
             vals = [min(series, key=lambda p: abs(p[0] - t))[1] for t in times] if series else []
-            out[n] = round(pmean(vals), 1)
+            out[n] = round(power_mean(vals) or SILENCE_DB, 1)
         return out
 
     def recent(self, window: float = 0.25) -> dict[str, float]:
         now = time.time()
         out = {}
-        with self.lock:
+        with self.cond:
             for s, d in self.data.items():
-                vals = [db for t, db in list(d)[-10:] if now - t <= window + 0.3]
+                vals = []
+                for t, db, _ in reversed(d):
+                    if len(vals) >= 10 or now - t > window + 0.3:
+                        break
+                    vals.append(db)
                 out[s] = round(max(vals), 1) if vals else SILENCE_DB
         return out
 
     def speakers(self) -> list[str]:
-        with self.lock:
+        with self.cond:
             return list(self.data)
+
+    def louder_elsewhere(self, speaker: str, t: float, db: float, margin: float) -> bool:
+        """Is another microphone clearly louder right now (= the other person is talking, we only hear them)?"""
+        with self.cond:
+            for s, d in self.data.items():
+                if s == speaker or not d:
+                    continue
+                for ot, odb, _ in reversed(d):          # the other channel's block closest to time t
+                    if ot <= t + BLOCK_S / 2:
+                        if ot >= t - 2.5 * BLOCK_S and odb > db + margin:
+                            return True
+                        break
+        return False
+
+    def same_mic_pairs(self, window: float = 20.0) -> list[tuple[str, str]]:
+        """Pairs of channels whose raw loudness was practically identical second by second while there was sound:
+        then both record the same microphone (e.g. 'Microsoft Sound Mapper' + the real device)."""
+        with self.cond:
+            snap = {s: list(d)[-int(window / BLOCK_S):] for s, d in self.data.items()}
+        seconds = {}
+        for s, items in snap.items():
+            bins = collections.defaultdict(list)
+            for t, _, raw in items:
+                bins[int(t)].append(raw)
+            seconds[s] = {k: power_mean(v) for k, v in bins.items() if len(v) >= 5}
+        names, out = sorted(seconds), []
+        for i, a in enumerate(names):
+            for b in names[i + 1:]:
+                common = [k for k in seconds[a] if k in seconds[b] and max(seconds[a][k], seconds[b][k]) > -55]
+                if len(common) < 8:
+                    continue
+                same = sum(abs(seconds[a][k] - seconds[b][k]) < 1.0 for k in common)
+                if same / len(common) >= 0.8:
+                    out.append((a, b))
+        return out
+
+
+class Vad:
+    """Is a 100 ms block speech? It must be clearly louder than the channel's own background noise
+    (the 20th percentile of the last 20 s). Used to end utterances quickly after a pause."""
+
+    def __init__(self, margin_db: float):
+        self.margin = margin_db
+        self.hist: collections.deque = collections.deque(maxlen=int(20 / BLOCK_S))
+        self.floor = SILENCE_DB
+
+    def __call__(self, raw_db: float) -> bool | None:
+        self.hist.append(raw_db)
+        if len(self.hist) < 50 or len(self.hist) % 5 == 0:   # recompute twice per second
+            s = sorted(self.hist)
+            self.floor = s[len(s) // 5]
+        if self.margin <= 0:
+            return None                                       # switched off: "don't know"
+        return raw_db > max(self.floor + self.margin, MIN_SPEECH_DB)
 
 
 # ============================================================================
-#  Audio sources: a live microphone or a WAV file. Both yield 16-bit mono blocks.
+#  Audio sources: a live microphone or a WAV file.
+#  Both yield (16-bit mono block, index of its first sample). The index counts ALL audio the device delivered,
+#  so blocks that had to be dropped show up as a jump and the clock stays right.
 # ============================================================================
 class MicSource:
     kind = "mic"
@@ -127,8 +239,16 @@ class MicSource:
         self.device = device
         self.label = str(device)
         self.rate = 0
-        self.t0 = 0.0             # wall-clock time of the first sample
-        self.overflows = 0
+        self.t0 = 0.0              # wall-clock time of sample 0
+        self.overflows = 0         # the sound driver itself reported lost input
+        self._q: queue.Queue | None = None
+        self._est: collections.deque = collections.deque(maxlen=int(30 / BLOCK_S))
+        self._lock = threading.Lock()
+
+    def backlog(self) -> float:
+        """Seconds of audio waiting for the recogniser (about 0 = keeping up with real time)."""
+        q = self._q
+        return q.qsize() * BLOCK_S if q is not None else 0.0
 
     def blocks(self, stop: threading.Event):
         import sounddevice as sd
@@ -141,28 +261,53 @@ class MicSource:
         except Exception:
             self.rate = int(info["default_samplerate"])
 
-        q: queue.Queue = queue.Queue(maxsize=int(30 / BLOCK_S))
-        first = []
+        q: queue.Queue = queue.Queue(maxsize=int(QUEUE_S / BLOCK_S))
+        self._q = q
+        with self._lock:
+            self._est.clear()
+        pos = [0]
 
         def callback(indata, frames, t, status):
-            if not first:
-                first.append(time.time() - frames / self.rate)
             if status.input_overflow:
                 self.overflows += 1
-            try:
-                q.put_nowait(bytes(indata))
-            except queue.Full:
-                self.overflows += 1
-
-        with sd.RawInputStream(samplerate=self.rate, blocksize=int(self.rate * BLOCK_S),
-                               device=self.device, channels=1, dtype="int16", callback=callback):
-            while not stop.is_set():
+            start = pos[0]
+            pos[0] += frames
+            with self._lock:  # when sample 0 must have been recorded, judging by this block's arrival
+                self._est.append(time.time() - pos[0] / self.rate)
+            item = (bytes(indata), start)
+            while True:
                 try:
-                    block = q.get(timeout=3)
-                except queue.Empty:
-                    raise RuntimeError("no audio from the microphone for 3 s (unplugged?)") from None
-                self.t0 = first[0]
-                yield block
+                    q.put_nowait(item)
+                    return
+                except queue.Full:
+                    # The recogniser is QUEUE_S behind real time. Drop the OLDEST audio in one piece (keeping the
+                    # newest second): words on the screen 5 s late are useless, and one cut damages fewer
+                    # utterances than many small holes.
+                    try:
+                        while q.qsize() > KEEP_AFTER_DROP_S / BLOCK_S:
+                            q.get_nowait()
+                    except queue.Empty:
+                        pass
+
+        try:
+            with sd.RawInputStream(samplerate=self.rate, blocksize=int(self.rate * BLOCK_S),
+                                   device=self.device, channels=1, dtype="int16", callback=callback):
+                n = 0
+                while not stop.is_set():
+                    try:
+                        block, start = q.get(timeout=3)
+                    except queue.Empty:
+                        raise RuntimeError("no audio from the microphone for 3 s (unplugged?)") from None
+                    if n % 10 == 0:
+                        # The least delayed block gives the best estimate of when sample 0 was recorded.
+                        # Re-estimated over the last 30 s, so the clock follows the sound card's own clock
+                        # (two devices drift apart by up to ~0.5 s in 10 minutes otherwise).
+                        with self._lock:
+                            self.t0 = min(self._est)
+                    n += 1
+                    yield block, start
+        finally:
+            self._q = None
 
 
 class FileClock:
@@ -204,6 +349,9 @@ class FileSource:
         self.clock, self.name = clock, name
         clock.join(name)
 
+    def backlog(self) -> float:
+        return 0.0
+
     def blocks(self, stop: threading.Event):
         try:
             with wave.open(str(self.path), "rb") as w:
@@ -211,7 +359,7 @@ class FileSource:
                     raise ValueError(f"{self.path.name}: needs a 16-bit PCM WAV file")
                 ch, self.rate = w.getnchannels(), w.getframerate()
                 n = int(self.rate * BLOCK_S)
-                started, i = time.monotonic(), 0
+                started, i, frame = time.monotonic(), 0, 0
                 while not stop.is_set():
                     data = w.readframes(n)
                     if not data:
@@ -226,7 +374,8 @@ class FileSource:
                         delay = started + i * BLOCK_S - time.monotonic()
                         if delay > 0:
                             time.sleep(delay)
-                    yield data
+                    yield data, frame
+                    frame += len(data) // 2
         finally:
             self.clock.finish(self.name)
 
@@ -240,9 +389,12 @@ class Channel(threading.Thread):
         self.name_, self.source, self.model, self.cfg = name, source, model, cfg
         self.emit, self.levels, self.stop, self.record_dir = emit, levels, stop, record_dir
         self.offset = getattr(cfg, "offsets", {}).get(name, 0.0)   # calibration correction, dB
+        self.vad = Vad(getattr(cfg, "vad_margin", 8.0))
         self.n_utt = 0
         self.utt: dict | None = None
         self.done = False
+        self.lost_s = 0.0          # audio that could not be recognised because the computer was too slow (total)
+        self._stats_at = time.time()
         levels.register(name)
 
     # -------------------------------------------------------------- lifecycle
@@ -270,7 +422,8 @@ class Channel(threading.Thread):
     def _status(self, state: str, message: str = "") -> None:
         self.emit({"type": "status", "speaker": self.name_, "state": state, "message": message,
                    "source": self.source.kind, "device": self.source.label, "sample_rate": self.source.rate,
-                   "overflows": self.source.overflows, "time": round(time.time(), 3)})
+                   "overflows": self.source.overflows, "lost_audio_s": round(self.lost_s, 1),
+                   "time": round(time.time(), 3)})
 
     def _make_recognizer(self, rate):
         from vosk import KaldiRecognizer
@@ -279,8 +432,8 @@ class Channel(threading.Thread):
         rec.SetWords(True)
         if hasattr(rec, "SetPartialWords"):
             rec.SetPartialWords(True)
-        if hasattr(rec, "SetEndpointerDelays"):  # newer Vosk builds only
-            try:
+        if hasattr(rec, "SetEndpointerDelays"):  # newer Vosk builds only; the listener's own pause detection
+            try:                                  # (Vad) does the same job on every build
                 rec.SetEndpointerDelays(5.0, self.cfg.end_silence, self.cfg.max_utterance)
             except Exception:  # noqa: BLE001
                 pass
@@ -302,107 +455,232 @@ class Channel(threading.Thread):
         return w
 
     def _run_once(self):
+        src = self.source
         rec = recording = None
-        samples, t = 0, time.time()
+        started = False
+        t = time.time()
         self.utt = None
+        self.speech_start = self.last_speech = None   # set by the pause detector (Vad)
+        self.next_frame = 0                           # index of the next sample we expect from the source
+        self.fed = 0                                  # samples given to the recogniser
+        self.gaps: list[tuple[int, int]] = []         # (samples fed before the gap, samples lost)
+        self._last_partial = 0.0
         try:
-            for block in self.source.blocks(self.stop):
-                if samples == 0:
+            for block, frame in src.blocks(self.stop):
+                n = len(block) // 2
+                if not started:
+                    started = True
                     self._status("listening")
-                    recording = self._open_recording(self.source.rate)
+                    recording = self._open_recording(src.rate)
                     if self.model is not None:
-                        rec = self._make_recognizer(self.source.rate)
-                samples += len(block) // 2
-                t = self.source.t0 + samples / self.source.rate
-                self.levels.add(self.name_, t, block_db(block) + self.offset)
+                        rec = self._make_recognizer(src.rate)
+
+                if frame > self.next_frame:
+                    # Audio was dropped because recognition fell behind. Finish what was said before the gap
+                    # and remember the gap, so the time of every later word is still right.
+                    lost = frame - self.next_frame
+                    self.lost_s += lost / src.rate
+                    if rec is not None:
+                        self._final(json.loads(rec.FinalResult()), src.t0 + self.next_frame / src.rate,
+                                    ended_by="audio_lost")
+                        self.gaps.append((self.fed, lost))
+                    if recording:
+                        recording.writeframes(b"\0\0" * lost)   # keeps the recording in step with real time
+                self.next_frame = frame + n
+                t = src.t0 + self.next_frame / src.rate         # wall-clock time at the end of this block
+
+                raw = block_db(block)
+                speech = self.vad(raw)
+                mid = t - n / src.rate / 2
+                self.levels.add(self.name_, mid, raw + self.offset, raw)
+                if speech and self.levels.louder_elsewhere(self.name_, mid, raw + self.offset,
+                                                           self.cfg.crosstalk_margin):
+                    speech = False   # only the other person, heard through our mic: our own utterance may end
                 if recording:
                     recording.writeframes(block)
+                self._stats(t)
                 if rec is None:
                     continue
-                if rec.AcceptWaveform(block):
+
+                if speech:
+                    self.last_speech = t
+                    if self.speech_start is None:
+                        self.speech_start = t - n / src.rate
+                ended = rec.AcceptWaveform(block)
+                self.fed += n
+                if ended:                                       # Vosk found the end of the utterance itself
                     self._final(json.loads(rec.Result()), t)
-                else:
+                    continue
+                why = self._end_reason(t, speech)
+                if why:                                         # our pause detector / length limit was faster
+                    self._final(json.loads(rec.FinalResult()), t, ended_by=why)
+                elif self._partial_due(t):
                     self._partial(json.loads(rec.PartialResult()), t)
-                    if self.utt and t - self.utt["start"] > self.cfg.max_utterance:
-                        self._final(json.loads(rec.FinalResult()), t, forced=True)
             if rec is not None:  # end of file or shutting down: flush the last words
-                self._final(json.loads(rec.FinalResult()), t)
+                self._final(json.loads(rec.FinalResult()), t, ended_by="stop")
         finally:
             if recording:
                 recording.close()
+            self.levels.close(self.name_)
+
+    # -------------------------------------------------------------- when does an utterance end?
+    def _end_reason(self, t: float, speech: bool | None) -> str | None:
+        start = self.speech_start if self.speech_start is not None else (self.utt["start"] if self.utt else None)
+        if start is None:
+            return None
+        if speech is False and self.last_speech is not None and t - self.last_speech >= self.cfg.end_silence:
+            return "silence"
+        length = t - start
+        if length > self.cfg.max_utterance and (not speech or length > self.cfg.max_utterance + MAX_OVERRUN_S):
+            return "max_length"       # cut at the next quiet block, not in the middle of a word
+        return None
+
+    def _partial_due(self, t: float) -> bool:
+        """Live previews cost CPU (they grow with the utterance), so: only while someone talks, at most every
+        --partial-every seconds, and not while recognition is behind real time."""
+        if self.vad.margin > 0 and self.speech_start is None and self.utt is None:
+            return False
+        if t - self._last_partial < self.cfg.partial_every:
+            return False
+        if self.source.backlog() > PARTIAL_MAX_BACKLOG_S:
+            return False
+        self._last_partial = t
+        return True
 
     # -------------------------------------------------------------- recognition results
+    def _abs(self, vt: float) -> float:
+        """Vosk counts time in the audio it was given; turn that into wall-clock time (adds audio lost before it)."""
+        rate = self.source.rate
+        lost = sum(n for fed_at, n in self.gaps if fed_at <= vt * rate + 1)
+        return self.source.t0 + vt + lost / rate
+
     def _new_utterance(self, start: float) -> dict:
         self.n_utt += 1
-        return {"id": f"{self.name_}-{self.n_utt}", "start": start, "words": [], "text": "", "emitted": False}
+        return {"id": f"{self.name_}-{self.n_utt}", "start": start, "words": [], "text": "", "emitted": False,
+                "ct": {}}
 
     def _partial(self, res: dict, t: float) -> None:
-        text = res.get("partial", "").strip()
+        text = (res.get("partial") or "").strip()
         if not text:
             return
+        pw = res.get("partial_result") or []
+        timed = bool(pw) and all("start" in w for w in pw)
         if self.utt is None:
-            pw = res.get("partial_result") or []
-            start = self.source.t0 + pw[0]["start"] if pw and "start" in pw[0] else t - 0.5
+            start = self._abs(pw[0]["start"]) if timed else t - 0.5
             self.utt = self._new_utterance(min(start, t))
         u = self.utt
-        if text == u["text"]:
+        if timed:   # leave out the words that were the other person (crosstalk), keep this person's words
+            words = [w["word"] for w in pw if not (self.cfg.drop_crosstalk and self._word_crosstalk(u, w, t))]
+        else:
+            words = text.split()
+            if self.cfg.drop_crosstalk and self._is_crosstalk(t - 1.0, t):
+                return
+        if words == u["words"]:
             return
-        words = text.split()
         same = 0
         for a, b in zip(u["words"], words):
             if a != b:
                 break
             same += 1
-        u["words"], u["text"] = words, text
-        if self._crosstalk(u["start"] - 0.2, t)[0] and self.cfg.drop_crosstalk:
+        u["words"], u["text"] = words, " ".join(words)
+        if not words:
             return
         u["emitted"] = True
-        self.emit({"type": "partial", "speaker": self.name_, "utterance": u["id"], "text": text,
+        self.emit({"type": "partial", "speaker": self.name_, "utterance": u["id"], "text": u["text"],
                    "words": words, "stable": min(same, len(words) - 1), "time": round(t, 3)})
 
-    def _final(self, res: dict, t: float, forced: bool = False) -> None:
+    def _word_crosstalk(self, u: dict, w: dict, t: float) -> bool:
+        key = (w["word"], round(w["start"], 2))
+        if key in u["ct"]:
+            return u["ct"][key]
+        s, e = self._abs(w["start"]), self._abs(w["end"])
+        ct = self._is_crosstalk(s, e)
+        if t - e > 1.0:   # old enough: all microphones' levels are in, the decision won't change any more
+            u["ct"][key] = ct
+        return ct
+
+    def _final(self, res: dict, t: float, ended_by: str = "recognizer") -> None:
         u, self.utt = self.utt, None
-        text = res.get("text", "").strip()
+        self.speech_start = self.last_speech = None
+        text = (res.get("text") or "").strip()
         if not text:
             if u and u["emitted"]:  # partials were shown, but nothing real came out: tell consumers
                 self.emit({"type": "rejected", "speaker": self.name_, "utterance": u["id"], "text": u["text"],
-                           "reason": "empty", "time": round(t, 3)})
+                           "reason": "empty", "ended_by": ended_by, "time": round(t, 3)})
             return
         u = u or self._new_utterance(t - 1.0)
 
         words = []
         for w in res.get("result") or []:
-            words.append({"word": w["word"], "start": round(self.source.t0 + w["start"], 3),
-                          "end": round(self.source.t0 + w["end"], 3), "conf": round(float(w.get("conf", 1.0)), 3)})
-        if words and self.source.t0 - 1 <= words[0]["start"] <= t + 1:
-            start, end = words[0]["start"], words[-1]["end"]
-        else:  # timestamps missing or implausible: use our own clock
-            start, end = u["start"], t
-        conf = sum(w["conf"] for w in words) / len(words) if words else 1.0
+            if "start" in w:
+                words.append({"word": w["word"], "start": round(self._abs(w["start"]), 3),
+                              "end": round(self._abs(w["end"]), 3), "conf": round(float(w.get("conf", 1.0)), 3)})
+        timed = bool(words) and self.source.t0 - 1 <= words[0]["start"] <= t + 1
+        start, end = (words[0]["start"], words[-1]["end"]) if timed else (u["start"], t)
 
-        crosstalk, own_db, others = self._crosstalk(start - 0.1, end + 0.1)
+        # Crosstalk, decided WORD BY WORD: when B answers right after A, A's microphone hears both and Vosk puts
+        # them into one utterance. B's words are dropped from it, A's words are kept.
+        self.levels.wait_for_others(self.name_, end, timeout=0.6)
+        if timed:
+            for w in words:
+                if self._is_crosstalk(w["start"], w["end"]):
+                    w["crosstalk"] = True
+            all_ct = all(w.get("crosstalk") for w in words)
+        else:
+            all_ct = self._is_crosstalk(start - 0.1, end + 0.1)
+            for w in words:
+                w["crosstalk"] = all_ct
+        n_ct = sum(bool(w.get("crosstalk")) for w in words)
+        drop = self.cfg.drop_crosstalk
+        kept = [w for w in words if not w.get("crosstalk")] if drop else words
+        out_text = " ".join(w["word"] for w in kept) if (drop and n_ct and kept) else text
+
+        basis = kept or words
+        conf = sum(w["conf"] for w in basis) / len(basis) if basis else 1.0
+        n_words = len(basis) if basis else len(text.split())
         reason = None
-        if crosstalk and self.cfg.drop_crosstalk:
+        if drop and all_ct:
             reason = "crosstalk"
-        elif conf < self.cfg.min_confidence:
-            reason = "low_confidence"
-        elif len(text.split()) == 1 and text in NOISE_WORDS:
+        elif conf < self.cfg.min_confidence and n_words <= SHORT_UTTERANCE_WORDS:
+            reason = "low_confidence"          # longer utterances always pass; every word carries its own conf
+        elif n_words == 1 and out_text in NOISE_WORDS:
             reason = "noise"
 
+        if not reason and timed and kept:
+            start, end = kept[0]["start"], kept[-1]["end"]
+        own_db, others = self._levels_over(start - 0.1, end + 0.1)
         ev = {"type": "rejected" if reason else "final", "speaker": self.name_, "utterance": u["id"],
-              "text": text, "start": round(start, 3), "end": round(end, 3), "duration": round(end - start, 3),
-              "confidence": round(conf, 3), "words": words, "level_db": own_db, "forced": forced,
-              "time": round(t, 3)}
+              "text": text if reason else out_text, "start": round(start, 3), "end": round(end, 3),
+              "duration": round(end - start, 3), "confidence": round(conf, 3),
+              "words": words if reason else kept, "level_db": own_db,
+              "forced": ended_by == "max_length", "ended_by": ended_by, "time": round(t, 3)}
         if reason:
             ev["reason"] = reason
-        elif crosstalk:
-            ev["crosstalk"] = True
+        elif n_ct and drop:
+            ev["dropped_words"] = [w["word"] for w in words if w.get("crosstalk")]
+            ev["full_text"] = text
+        elif n_ct:
+            ev["crosstalk"] = True             # --keep-crosstalk: kept, but marked
         if others:
             ev["other_levels_db"] = others
         self.emit(ev)
 
-    def _crosstalk(self, t0: float, t1: float):
+    def _is_crosstalk(self, t0: float, t1: float) -> bool:
         """Was this really said into *our* mic? If another mic was clearly louder, it is the other person."""
+        if t1 - t0 < MIN_WORD_WINDOW_S:
+            pad = (MIN_WORD_WINDOW_S - (t1 - t0)) / 2
+            t0, t1 = t0 - pad, t1 + pad
+        own = self.levels.mean_db(self.name_, t0, t1)
+        if own is None:
+            return False
+        for s in self.levels.speakers():
+            if s != self.name_:
+                v = self.levels.mean_db(s, t0, t1)
+                if v is not None and v > own + self.cfg.crosstalk_margin:
+                    return True
+        return False
+
+    def _levels_over(self, t0: float, t1: float):
         own = self.levels.mean_db(self.name_, t0, t1)
         others = {}
         for s in self.levels.speakers():
@@ -410,9 +688,19 @@ class Channel(threading.Thread):
                 v = self.levels.mean_db(s, t0, t1)
                 if v is not None:
                     others[s] = round(v, 1)
-        if own is None or not others:
-            return False, (round(own, 1) if own is not None else None), others
-        return any(v > own + self.cfg.crosstalk_margin for v in others.values()), round(own, 1), others
+        return (round(own, 1) if own is not None else None), others
+
+    def _stats(self, t: float) -> None:
+        now = time.time()
+        if now - self._stats_at < STATS_EVERY_S:
+            return
+        self._stats_at = now
+        live = self.source.kind == "mic" or getattr(self.source, "realtime", False)
+        self.emit({"type": "stats", "speaker": self.name_,
+                   "lag_s": round(max(0.0, now - t), 2) if live else None,
+                   "backlog_s": round(self.source.backlog(), 1), "lost_audio_s": round(self.lost_s, 1),
+                   "device_overflows": self.source.overflows, "noise_floor_db": round(self.vad.floor, 1),
+                   "time": round(now, 3)})
 
 
 # ============================================================================
@@ -430,10 +718,14 @@ class Hub:
         self.started = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         self.file = open(transcript, "a", encoding="utf-8") if transcript else None
         self.transcript = transcript
+        self.lost_seen: dict[str, float] = {}
+        self.warned: set = set()
+        self.warnings: list[dict] = []
 
     def hello(self) -> dict:
         return {"type": "hello", "schema": SCHEMA_VERSION, "session": self.session, "started": self.started,
-                "model": self.args.model or self.args.model_name, "channels": list(self.channels.values())}
+                "model": self.args.model or self.args.model_name, "channels": list(self.channels.values()),
+                "warnings": self.warnings}
 
     def publish(self, ev: dict) -> None:
         self.seq += 1
@@ -441,6 +733,8 @@ class Hub:
         kind = ev["type"]
         if kind == "status":
             self.channels[ev["speaker"]] = {k: ev[k] for k in ("speaker", "source", "device", "sample_rate", "state")}
+        elif kind == "warning":
+            self.warnings.append(ev)
         if self.file and (kind != "partial" or self.args.log_partials):
             self.file.write(json.dumps(ev, ensure_ascii=False) + "\n")
             self.file.flush()
@@ -449,12 +743,19 @@ class Hub:
         self._print(ev)
         self.broadcast(ev)
 
+    def warn(self, key, message: str, **fields) -> None:
+        if key in self.warned:
+            return
+        self.warned.add(key)
+        self.publish({"type": "warning", "message": message, "time": round(time.time(), 3), **fields})
+
     def _print(self, ev: dict) -> None:
         kind = ev["type"]
-        clock = dt.datetime.fromtimestamp(ev.get("start", ev.get("time", time.time()))).strftime("%H:%M:%S")
+        clock = dt.datetime.fromtimestamp(ev.get("start", ev.get("time") or time.time())).strftime("%H:%M:%S")
         if kind == "final":
             low = [w["word"] for w in ev["words"] if w["conf"] < 0.6]
             extra = f"conf {ev['confidence']:.2f}" + (f", unsure: {' '.join(low)}" if low else "")
+            extra += f", left out (other person): {' '.join(ev['dropped_words'])}" if ev.get("dropped_words") else ""
             extra += ", crosstalk?" if ev.get("crosstalk") else ""
             extra += ", cut at max length" if ev["forced"] else ""
             say(f"{clock}  {ev['speaker']:<3} {ev['text']}   ({extra})")
@@ -466,6 +767,18 @@ class Hub:
             msg = f" - {ev['message']}" if ev["message"] else ""
             rate = f" @ {ev['sample_rate']} Hz" if ev["sample_rate"] else ""
             say(f"[{ev['speaker']}] {ev['state']}: {ev['device']}{rate}{msg}")
+        elif kind == "stats":
+            s, lost = ev["speaker"], ev["lost_audio_s"]
+            new_loss = lost - self.lost_seen.get(s, 0.0)
+            self.lost_seen[s] = lost
+            if new_loss > 0:
+                say(f"[{s}] WARNING: {new_loss:.1f} s of audio could not be recognised in time and was skipped "
+                    f"({lost:.1f} s in total). The computer is too slow: close other programs, plug in the charger, "
+                    f"use a smaller --partial-every, or the small Vosk model.")
+            elif (ev["lag_s"] or 0) > 2:
+                say(f"[{s}] WARNING: recognition is {ev['lag_s']:.1f} s behind real time.")
+        elif kind == "warning":
+            say("\n" + "!" * 70 + f"\n  WARNING: {ev['message']}\n" + "!" * 70)
 
     # ---------------- networking (standard library only) ----------------
     def broadcast(self, ev: dict) -> None:
@@ -539,6 +852,7 @@ class Hub:
                 pass
 
     async def level_loop(self, meter: bool) -> None:
+        last_check = time.monotonic()
         while True:
             await asyncio.sleep(0.1 if meter else 0.2)
             lv = self.levels.recent()
@@ -547,6 +861,14 @@ class Hub:
             if meter:
                 sys.stderr.write("\r" + format_levels(lv) + "  ")
                 sys.stderr.flush()
+            if time.monotonic() - last_check >= 5:
+                last_check = time.monotonic()
+                for a, b in self.levels.same_mic_pairs():
+                    self.warn(("same_mic", a, b),
+                              f"{a} and {b} sound exactly the same - they are most likely the SAME microphone "
+                              f"(e.g. 'Microsoft Sound Mapper' is only another name for the default mic). "
+                              f"Words cannot be assigned to the right person. Choose two different microphones.",
+                              code="same_microphone", speakers=[a, b])
 
 
 MONITOR_HTML = r"""<!doctype html>
@@ -562,13 +884,17 @@ MONITOR_HTML = r"""<!doctype html>
   header b { color:var(--text); font-size:14px; }
   #conn::before { content:"●"; margin-right:6px; color:var(--bad); }
   #conn.on::before { color:var(--ok); }
+  #warn { display:none; padding:10px 16px; background:#3a1d17; color:#ffd2c4; border-bottom:1px solid var(--bad); font-size:14px; }
   #cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:1px; background:var(--line);
           height:calc(100vh - 44px); }
+  body.warned #cols { height:calc(100vh - 44px - var(--warnh, 44px)); }
   .col { background:var(--bg); display:flex; flex-direction:column; min-height:0; }
-  .head { padding:12px 16px; display:flex; align-items:center; gap:12px; background:var(--panel); border-bottom:1px solid var(--line); }
+  .head { padding:12px 16px; display:flex; align-items:center; gap:12px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .name { font-weight:700; font-size:20px; min-width:28px; }
   .state { font-size:12px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:40%; }
   .state.bad { color:var(--bad); }
+  .diag { font-size:12px; color:var(--faint); width:100%; }
+  .diag.bad { color:var(--bad); }
   .meter { flex:1; height:8px; background:#1d212a; border-radius:4px; overflow:hidden; }
   .meter i { display:block; height:100%; width:0; background:var(--ok); transition:width .12s linear; }
   .meter i.hot { background:var(--bad); }
@@ -585,10 +911,11 @@ MONITOR_HTML = r"""<!doctype html>
 </style></head>
 <body>
 <header><b>Listener</b><span id="conn">connecting</span><span id="sess"></span><span id="model"></span></header>
+<div id="warn"></div>
 <div id="cols"><div class="empty">Waiting for the listener…</div></div>
 <script>
 (() => {
-  const cols = {}, utts = {};
+  const cols = {}, utts = {}, warned = new Set();
   const $ = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
 
@@ -598,11 +925,21 @@ MONITOR_HTML = r"""<!doctype html>
     box.querySelector('.empty')?.remove();
     const c = $('div', 'col'), head = $('div', 'head'), meter = $('div', 'meter'), bar = $('i');
     meter.append(bar);
-    const state = $('span', 'state', ''), db = $('span', 'db', '–'), log = $('div', 'log');
-    head.append($('span', 'name', name), meter, db, state);
+    const state = $('span', 'state', ''), db = $('span', 'db', '–'), diag = $('span', 'diag', ''), log = $('div', 'log');
+    head.append($('span', 'name', name), meter, db, state, diag);
     c.append(head, log);
     box.append(c);
-    return cols[name] = { bar, db, state, log };
+    return cols[name] = { bar, db, state, diag, log };
+  }
+
+  function warn(ev) {
+    if (warned.has(ev.message)) return;
+    warned.add(ev.message);
+    const w = document.getElementById('warn');
+    w.style.display = 'block';
+    w.append($('div', '', '⚠ ' + ev.message));
+    document.body.classList.add('warned');
+    document.body.style.setProperty('--warnh', w.offsetHeight + 'px');
   }
 
   function render(ev) {
@@ -620,7 +957,12 @@ MONITOR_HTML = r"""<!doctype html>
       });
     } else txt.textContent = ev.text;
     row.append(txt);
-    if (ev.type === 'final') row.append($('span', 'meta', (ev.confidence * 100).toFixed(0) + '%' + (ev.crosstalk ? ' · crosstalk?' : '')));
+    if (ev.type === 'final') {
+      let m = (ev.confidence * 100).toFixed(0) + '%';
+      if (ev.crosstalk) m += ' · crosstalk?';
+      if (ev.dropped_words?.length) m += ' · left out (other person): ' + ev.dropped_words.join(' ');
+      row.append($('span', 'meta', m));
+    }
     if (ev.type === 'rejected') row.append($('span', 'why', ev.reason));
     if (stick) c.log.scrollTop = c.log.scrollHeight;
   }
@@ -636,6 +978,7 @@ MONITOR_HTML = r"""<!doctype html>
         document.getElementById('sess').textContent = 'session ' + ev.session;
         document.getElementById('model').textContent = ev.model || '';
         ev.channels.forEach(ch => { const c = col(ch.speaker); c.state.textContent = ch.state + ' · ' + ch.device; });
+        (ev.warnings || []).forEach(warn);
       } else if (ev.type === 'level') {
         for (const [s, db] of Object.entries(ev.levels)) {
           const c = col(s), pct = Math.max(0, Math.min(100, (db + 60) / 60 * 100));
@@ -646,7 +989,13 @@ MONITOR_HTML = r"""<!doctype html>
         const c = col(ev.speaker);
         c.state.textContent = ev.state + ' · ' + ev.device + (ev.message ? ' · ' + ev.message : '');
         c.state.classList.toggle('bad', ev.state === 'error' || ev.state === 'reconnecting');
-      } else if (ev.utterance) render(ev);
+      } else if (ev.type === 'stats') {
+        const c = col(ev.speaker);
+        const lag = ev.lag_s == null ? '' : 'behind real time ' + ev.lag_s.toFixed(1) + ' s · ';
+        c.diag.textContent = lag + 'skipped audio ' + ev.lost_audio_s.toFixed(1) + ' s · noise ' + ev.noise_floor_db.toFixed(0) + ' dB';
+        c.diag.classList.toggle('bad', ev.lost_audio_s > 0 || (ev.lag_s || 0) > 2);
+      } else if (ev.type === 'warning') warn(ev);
+      else if (ev.utterance) render(ev);
     };
   }
   connect();
@@ -674,7 +1023,7 @@ def load_model(args):
 
 
 def parse_specs(specs: list[str], what: str):
-    out, names = [], set()
+    out, names, values = [], set(), set()
     for i, spec in enumerate(specs):
         name, sep, value = spec.partition("=")
         if not sep:
@@ -688,6 +1037,10 @@ def parse_specs(specs: list[str], what: str):
             value = None                      # the system's default microphone
         elif what == "--mic" and value.isdigit():
             value = int(value)
+        if value in values:
+            sys.exit(f"{what} {spec!r}: the same {'microphone' if what == '--mic' else 'file'} is used twice. "
+                     "Every person needs their own.")
+        values.add(value)
         out.append((name, value))
     return out
 
@@ -771,7 +1124,10 @@ def calibrate(args) -> None:
     for who in names:
         if results[who][who] < -55:
             say(f"  ! Person {who} is very quiet on their own mic ({results[who][who]:.0f} dB): wrong device, muted, or too far away?")
-    if quality == "poor":
+    if abs(d_a) < 1.0 and abs(d_b) < 1.0:
+        say("  ! Both microphones measured the same for both people: they are most likely the SAME microphone"
+            " (e.g. 'Microsoft Sound Mapper' = the default mic). Choose two different devices.")
+    elif quality == "poor":
         say("  ! The two mics hear both people almost equally. Put each mic closer to its own person"
             " (headset / lavalier), or further apart. Otherwise words may be assigned to the wrong person.")
     result = {"type": "calibration", "offsets": {a: 0.0, b: offset_b}, "crosstalk_margin": margin,
@@ -793,9 +1149,10 @@ def list_devices() -> None:
         if d["max_input_channels"] > 0:
             api = sd.query_hostapis(d["hostapi"])["name"]
             mark = "*" if i == default_in else " "
-            print(f" {mark}{i:>3}  {d['name']}   [{api}, {int(d['default_samplerate'])} Hz]")
+            alias = "   <- only another name for the default mic, don't use" if is_alias_device(d["name"]) else ""
+            print(f" {mark}{i:>3}  {d['name']}   [{api}, {int(d['default_samplerate'])} Hz]{alias}")
     print("\n * = system default.  On Windows the same mic appears once per audio API; any of them works,"
-          "\n     'Windows WASAPI' usually has the lowest latency.")
+          "\n     'Windows WASAPI' usually has the lowest latency. Never give the same physical mic to two people.")
 
 
 async def run(args) -> None:
@@ -837,7 +1194,8 @@ async def run(args) -> None:
     hub.publish({"type": "session", "session": session, "started": hub.started,
                  "model": None if args.meter else (args.model or args.model_name),
                  "settings": {k: getattr(args, k) for k in ("min_confidence", "crosstalk_margin", "drop_crosstalk",
-                                                             "max_utterance", "end_silence")}})
+                                                             "max_utterance", "end_silence", "vad_margin",
+                                                             "partial_every", "offsets")}})
     for ch in channels:
         ch.start()
 
@@ -883,14 +1241,20 @@ def main() -> None:
     rec.add_argument("--model-name", default=DEFAULT_MODEL,
                      help=f"Vosk model to download automatically (default {DEFAULT_MODEL})")
     rec.add_argument("--min-confidence", type=float, default=0.45,
-                     help="ignore utterances whose average word confidence is below this (0..1)")
+                     help="ignore SHORT utterances (1-2 words) whose average word confidence is below this (0..1);"
+                          " longer ones always pass, every word carries its own confidence")
     rec.add_argument("--crosstalk-margin", type=float, default=3.0,
-                     help="dB: an utterance is the other person's if their mic was louder by more than this")
+                     help="dB: a word is the other person's if their mic was louder by more than this")
     rec.add_argument("--keep-crosstalk", dest="drop_crosstalk", action="store_false",
                      help="don't drop crosstalk, only mark it with \"crosstalk\": true")
-    rec.add_argument("--max-utterance", type=float, default=15.0, help="seconds; longer speech is cut into pieces")
-    rec.add_argument("--end-silence", type=float, default=0.6,
-                     help="seconds of silence that end an utterance (only on Vosk builds that support it)")
+    rec.add_argument("--max-utterance", type=float, default=15.0,
+                     help="seconds; longer speech is cut into pieces (at the next pause)")
+    rec.add_argument("--end-silence", type=float, default=0.6, help="seconds of silence that end an utterance")
+    rec.add_argument("--vad-margin", type=float, default=8.0,
+                     help="dB above the mic's background noise that counts as speech, for --end-silence;"
+                          " 0 = leave the end of utterances to Vosk alone (slower)")
+    rec.add_argument("--partial-every", type=float, default=0.3,
+                     help="seconds between live 'partial' updates; larger = less CPU (default 0.3)")
 
     out = ap.add_argument_group("output")
     out.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to allow other computers to connect")

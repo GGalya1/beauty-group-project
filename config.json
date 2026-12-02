@@ -12,7 +12,10 @@
   "calibration": null,
   "screens": 2,
   "listener_args": [],
-  "bridge_args": [],
+  "bridge_args": [
+    "--analyzer",
+    "claude"
+  ],
   "display_port": 8765,
   "listener_port": 8766
 }

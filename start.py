@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -44,6 +45,9 @@ DEFAULT_CONFIG = {
 }
 ROLES = [("A", "person A, e.g. the laptop's own microphone"),
          ("B", "person B, e.g. the Sony headphones")]
+# Windows lists the default microphone a second time under these names. Choosing one of them plus the real device
+# means both people are recorded by the SAME microphone (this happened in the session of 18.11.2026).
+ALIAS_DEVICE = re.compile(r"sound ?mapper|primary sound capture|prim(ä|ae)rer soundaufnahme", re.IGNORECASE)
 
 
 def say(msg: str = "") -> None:
@@ -96,7 +100,7 @@ def input_devices(all_apis: bool = False) -> list[dict]:
     default_api = devices[default_in]["hostapi"] if default_in is not None else None
     out = []
     for i, d in enumerate(devices):
-        if d["max_input_channels"] < 1:
+        if d["max_input_channels"] < 1 or ALIAS_DEVICE.search(d["name"]):
             continue
         if not all_apis and default_api is not None and d["hostapi"] != default_api:
             continue
@@ -135,9 +139,10 @@ def choose_mics(cfg: dict, all_apis: bool) -> None:
     for role, hint in ROLES:
         while True:
             raw = input(f"\nNumber of the microphone for {hint}: ").strip()
-            if raw.isdigit() and 1 <= int(raw) <= len(devs) and int(raw) not in used:
-                used.add(int(raw))
+            # the same physical mic can be listed several times (once per audio API): compare names, not numbers
+            if raw.isdigit() and 1 <= int(raw) <= len(devs) and devs[int(raw) - 1]["name"] not in used:
                 d = devs[int(raw) - 1]
+                used.add(d["name"])
                 mics[role] = {"name": d["name"], "hostapi": d["hostapi"]}
                 break
             say("  Please type one of the numbers above (a different one for each person).")
@@ -147,6 +152,13 @@ def choose_mics(cfg: dict, all_apis: bool) -> None:
 
 
 def mic_args(cfg: dict) -> list[str]:
+    names = [m["name"] for m in cfg["mics"].values()]
+    for name in names:
+        if ALIAS_DEVICE.search(name):
+            sys.exit(f"'{name}' is not a real microphone, only another name for the default one: both people would"
+                     " be recorded by the same mic.\nChoose two different microphones with:  python start.py --setup")
+    if len(set(names)) < len(names):
+        sys.exit("Both people use the same microphone. Choose two different ones with:  python start.py --setup")
     args = []
     for role, saved in cfg["mics"].items():
         idx = resolve_mic(saved)
@@ -256,6 +268,9 @@ def main() -> None:
                 run_calibration(cfg)
         elif args.calibrate:
             run_calibration(cfg)
+        if not cfg.get("calibration"):
+            say("\nNOTE: the microphones are not calibrated. Without calibration the program may assign words to the"
+                "\n      wrong person or drop them as 'crosstalk'. Recommended:  python start.py --calibrate")
 
     dport, lport = cfg["display_port"], cfg["listener_port"]
     display_url = f"http://localhost:{dport}/?ws=ws://localhost:{dport}"

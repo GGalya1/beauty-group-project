@@ -1,7 +1,8 @@
 # Word Bubbles
 
 Two people talk; the emotionally important words of their conversation appear live as bubbles on two monitors.
-Built for a Hands-on HCI lab study. Everything runs **offline on one laptop, for free**.
+Built for a Hands-on HCI lab study. Runs on one laptop. Words are chosen either **offline by word lists**
+(free) or **by Claude** (online, understands context; a few cents per conversation) — see "Claude" below.
 
 > **All code in this project was written 100% with AI** (Claude, Anthropic):
 > the display with Claude Opus 4.8, the listener, bridge and `start.py` with Claude Opus 5.5.
@@ -67,6 +68,22 @@ While running, type into the console: `/clear` (empty the screens), `/pause`, `/
 
 ---
 
+## Claude chooses the words
+
+`config.json` contains `"bridge_args": ["--analyzer", "claude"]`: Claude decides which words appear, in which style and
+size, using the last sentences as context. Needs internet and an API key:
+
+1. Create a key at https://console.anthropic.com (paid separately from a Claude.ai plan; a few dollars of credit are
+   enough for the whole study).
+2. Save it as `bridge/claude_api_key.txt` (one line). This file is in `.gitignore` — never commit or share it.
+3. `python start.py --test` and type sentences to check it.
+
+If Claude does not answer, the bridge uses the word lists for that sentence. To work fully offline, remove
+`"--analyzer", "claude"` from `bridge_args`. Details, settings and what to write in the method section:
+`bridge/README.md` → "Claude mode". Claude's instructions are in `bridge/claude_prompt.md`.
+
+Only the text of what was said is sent to Anthropic (no audio) — mention it in the consent form.
+
 ## Laptop microphone + Bluetooth headphones: what to know
 
 - **Why calibration matters:** both microphones hear both people. The listener decides who spoke by which mic was louder.
@@ -85,10 +102,12 @@ While running, type into the console: `/clear` (empty the screens), `/pause`, `/
 | What | Where |
 |---|---|
 | Everything that was said (who, what, when, confidence) | `listener/transcripts/<session>.jsonl` |
-| Every word decision (shown or not, style, size, why) | `bridge/logs/session-<time>.jsonl` |
+| Every word decision (shown or not, style, size, why; Claude's answers) | `bridge/logs/session-<time>.jsonl` |
+| Check a session: lost audio, delays, same mic twice | `python listener/report.py` |
 | Audio (only with `"listener_args": ["--record"]` in `config.json`) | `listener/recordings/<session>/` |
 
-All of it stays on the laptop. Mention transcripts and recordings in the participants' consent form.
+Transcripts, logs and recordings stay on the laptop. In Claude mode the text of each sentence is also sent to
+Anthropic's API. Mention all of this in the participants' consent form.
 
 ## Settings (`config.json`)
 
