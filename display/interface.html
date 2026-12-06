@@ -219,6 +219,74 @@
   #zone .h[data-dir=s]  { left: calc(50% - 9px); bottom: 3px; cursor: ns-resize; }
   #zone .h[data-dir=sw] { left: 3px;  bottom: 3px; cursor: nesw-resize; }
   #zone .h[data-dir=w]  { left: 3px;  top: calc(50% - 9px);   cursor: ew-resize; }
+
+  /* ---------- Real size: ruler to measure with a tape measure, outline of the drawing area ---------- */
+  #ruler {
+    position: fixed; inset: 0; z-index: 2147483647; display: none;
+    background: rgba(8, 10, 15, 0.92);
+    font-family: "Inter", "Segoe UI", Roboto, Arial, sans-serif; color: #e8ecf3;
+  }
+  #ruler.on { display: block; cursor: default; }
+  #ruler .bar {
+    position: absolute; top: calc(50% - 30px); height: 60px; left: 10%; width: 80%;
+    background: #ffc857; box-sizing: border-box;
+    border-left: 3px solid #e8ecf3; border-right: 3px solid #e8ecf3;
+  }
+  #ruler .bar::before, #ruler .bar::after {          /* arrows: measure from edge to edge */
+    content: ""; position: absolute; top: 50%; left: 6px; right: 6px; border-top: 2px dashed #0c0e14;
+  }
+  #ruler .box {
+    position: absolute; left: 50%; top: calc(50% + 70px); transform: translateX(-50%);
+    width: min(640px, 90vw); text-align: center; font-size: 18px; line-height: 1.5;
+  }
+  #ruler .box b { color: #ffc857; }
+  #ruler input {
+    width: 120px; margin: 14px 8px 0; padding: 8px 10px; font: 600 22px/1 inherit; text-align: right;
+    background: #0c0e14; color: #e8ecf3; border: 2px solid #ffc857; border-radius: 8px;
+  }
+  #ruler button {
+    margin: 14px 4px 0; padding: 10px 18px; font: 600 16px/1 inherit; border-radius: 8px; cursor: pointer;
+    border: 1px solid #3a4150; background: #1c2029; color: #e8ecf3;
+  }
+  #ruler button.ok { background: #ffc857; color: #0c0e14; border-color: #ffc857; }
+  #ruler .err { color: #ff6b6b; min-height: 1.5em; font-size: 15px; }
+  #area {
+    position: fixed; z-index: 2147483645; display: none; pointer-events: none;
+    border: 1px dashed rgba(232, 236, 243, 0.45); border-radius: 6px; box-sizing: border-box;
+  }
+  body.debug #area.on { display: block; }
+  #area span { position: absolute; left: 8px; top: 6px; font: 12px/1 "Inter", "Segoe UI", Arial, sans-serif;
+               color: rgba(232, 236, 243, 0.6); }
+  #debug .info { margin-top: 6px; font-size: 12px; line-height: 1.45; color: #9aa3b5; }
+  #debug .info b { color: #e8ecf3; font-weight: 600; }
+  #debug .info .warn { color: #ffc857; }
+
+  /* ---------- Overlays (one at a time): survey QR code / card text, in the top-left corner (not where the
+                 head is); the bubbles are hidden meanwhile ---------- */
+  #stage { transition: opacity 0.5s ease; }
+  body.overlay #stage { opacity: 0; }
+  #survey {
+    position: fixed; z-index: 2147483640; display: none;
+    align-items: center; gap: 0.9em;
+    font-family: "Inter", "Segoe UI", Roboto, Arial, sans-serif; font-weight: 700; color: #f3f5f9;
+    opacity: 0; transition: opacity 0.5s ease;
+  }
+  body.survey #survey { display: flex; opacity: 1; }
+  #survey .qr {
+    background: #fff; border-radius: 0.35em; padding: 0.35em;   /* white quiet zone: phones need it to scan */
+    line-height: 0; flex: none;
+  }
+  #survey .qr img { display: block; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+  #survey .txt { line-height: 1.15; }
+  #survey .missing { color: #ff6b6b; font-size: 0.4em; font-weight: 500; display: none; margin-top: 0.6em; }
+  #survey.noimg .qr { display: none; }
+  #survey.noimg .missing { display: block; }
+  #card {
+    position: fixed; z-index: 2147483640; display: none; opacity: 0; transition: opacity 0.5s ease;
+    font-family: "Inter", "Segoe UI", Roboto, Arial, sans-serif; font-weight: 700; color: #f3f5f9;
+    line-height: 1.2; white-space: pre-line; overflow-wrap: break-word;
+  }
+  body.card #card { display: block; opacity: 1; }
 </style>
 </head>
 <body>
@@ -231,6 +299,26 @@
   <div class="h" data-dir="sw"></div><div class="h" data-dir="w"></div>
 </div>
 
+<div id="survey">
+  <div class="qr"><img id="survey-img" alt="QR code"></div>
+  <div class="txt">Scan for survey<div class="missing" id="survey-missing"></div></div>
+</div>
+
+<div id="card"></div>
+
+<div id="area"><span>drawing area = the same size in cm as the smallest screen</span></div>
+
+<div id="ruler">
+  <div class="bar"></div>
+  <div class="box">
+    Measure the <b>yellow bar</b> on this screen with a tape measure, <b>from the left edge to the right edge</b>,
+    and type its length:<br>
+    <input type="number" id="ruler-cm" min="5" max="1000" step="0.1" placeholder="e.g. 98.5"> cm
+    <div class="err" id="ruler-err"></div>
+    <button class="ok" id="ruler-save">Save</button><button id="ruler-cancel">Cancel</button>
+  </div>
+</div>
+
 <div id="debug">
   <h3>Debug <kbd>Press D to hide</kbd></h3>
   <div class="label" style="margin-top:0">Spawn bubble</div>
@@ -240,7 +328,15 @@
   <input type="range" id="dbg-size" min="10" max="160" step="1" value="32">
 
   <hr>
-  <div class="label"><span>All bubbles on this screen</span><span id="dbg-scale-val">× 0.75</span></div>
+  <div class="label"><span>Real size (same cm on every TV)</span></div>
+  <div class="info" id="dbg-real"></div>
+  <button class="reset small" id="dbg-measure">Measure this screen</button>
+  <div class="row">
+    <input type="checkbox" id="dbg-same-area" checked>
+    <label for="dbg-same-area">Same drawing area on every TV (the bigger one uses only the size of the smaller)</label>
+  </div>
+
+  <div class="label"><span>All bubbles, all screens</span><span id="dbg-scale-val">× 0.75</span></div>
   <input type="range" id="dbg-scale" min="0.3" max="1.5" step="0.05" value="0.75">
 
   <div class="row">
@@ -302,33 +398,101 @@
     scale: 0.75,       // every size is multiplied by this (big TVs: smaller bubbles, more words fit)
   };
 
-  /* ------------------- Per-screen settings (saved in the browser) -------------------
-   * The no-word zone and the size factor are set in the debug panel and remembered per screen
-   * (?speaker=A and ?speaker=B separately), so each TV keeps its own setting across restarts.
-   * The zone is stored as fractions of the screen, so it survives F11 / another resolution.
+  /* ------------------------ Settings (saved in the browser) ------------------------
+   * Per screen (?speaker=A and ?speaker=B separately): the no-word zone and the measured real size of the screen
+   *   (CSS pixels per cm). The zone is stored as fractions of the screen, so it survives F11 / another resolution.
+   * Shared by all screens (both windows run on the same address, so they see the same localStorage):
+   *   the size factor and "same drawing area". A change in one window reaches the other one at once.
    * ---------------------------------------------------------------------------------- */
   const params = new URLSearchParams(location.search);
   const screenName = (params.get('speaker') || 'all').trim().toUpperCase() || 'ALL';
   const STORE_KEY = 'wordbubbles:screen:' + screenName;
   // Default: bottom centre, where the head of the person sitting in front of the screen is
   const DEFAULT_ZONE = Object.freeze({ on: true, x: 0.36, y: 0.56, w: 0.28, h: 0.44 });
-  const settings = { zone: { ...DEFAULT_ZONE }, scale: CONFIG.scale };
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
+  const SCREEN_PREFIX = 'wordbubbles:screen:';
+  const SHARED_KEY = 'wordbubbles:shared';
+  const readJSON = key => { try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { return null; } };
+  const writeJSON = (key, v) => { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* not saved */ } };
+  const num = v => Number.isFinite(v) && v > 0 ? v : null;
+
+  // pxPerCm: measured with a tape measure (null = not measured); widthCm/heightCm: this window in cm (for "same area")
+  const settings = { zone: { ...DEFAULT_ZONE }, pxPerCm: null, widthCm: null, heightCm: null };
+  const shared = { scale: CONFIG.scale, sameArea: true };
+  {
+    const saved = readJSON(STORE_KEY);
     if (saved && typeof saved === 'object') {
       if (saved.zone && ['x', 'y', 'w', 'h'].every(k => Number.isFinite(saved.zone[k])))
         settings.zone = { on: saved.zone.on !== false, x: saved.zone.x, y: saved.zone.y, w: saved.zone.w, h: saved.zone.h };
-      if (Number.isFinite(saved.scale)) settings.scale = saved.scale;
+      settings.pxPerCm = num(saved.pxPerCm);
+      settings.widthCm = num(saved.widthCm);
+      settings.heightCm = num(saved.heightCm);
     }
-  } catch (e) { /* no storage (private window, file:// restrictions): defaults */ }
-  const saveSettings = () => {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (e) { /* not saved, still works */ }
-  };
+    const sh = readJSON(SHARED_KEY);
+    if (sh && typeof sh === 'object') {
+      if (Number.isFinite(sh.scale)) shared.scale = sh.scale;
+      if (typeof sh.sameArea === 'boolean') shared.sameArea = sh.sameArea;
+    } else if (saved && Number.isFinite(saved.scale)) {
+      shared.scale = saved.scale;          // from the version where the factor was per screen
+    }
+  }
+  const saveSettings = () => writeJSON(STORE_KEY, settings);
+  const saveShared = () => writeJSON(SHARED_KEY, shared);
+
+  // Every measured screen, this one included: [{name, pxPerCm, widthCm, heightCm}]
+  function measuredScreens() {
+    const out = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(SCREEN_PREFIX) || key === STORE_KEY) continue;
+        const v = readJSON(key);
+        if (v && num(v.pxPerCm)) out.push({ name: key.slice(SCREEN_PREFIX.length), pxPerCm: v.pxPerCm,
+                                            widthCm: num(v.widthCm), heightCm: num(v.heightCm) });
+      }
+    } catch (e) { /* no storage */ }
+    if (settings.pxPerCm) out.push({ name: screenName, pxPerCm: settings.pxPerCm,
+                                     widthCm: settings.widthCm, heightCm: settings.heightCm, me: true });
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
 
   const stage = document.getElementById('stage');
   const bubbles = [];
   let W = innerWidth, H = innerHeight;
   let nextId = 1;
+
+  /* ------------------------------ Real size ------------------------------
+   * Pixels are a share of the screen, not centimetres: with the same resolution a 30 px word is physically bigger
+   * on the bigger TV. Once every screen is measured (debug panel -> "Measure this screen"), sizes are converted so
+   * that 1 size unit is the same number of cm on all screens. Reference = the screen with the most pixels per cm
+   * (usually the smaller TV): it stays as it is, the other screens are made to match it.
+   *   PHYS  = factor for this screen's pixels (1 on the reference screen or when not everything is measured)
+   *   area  = where bubbles may be: the whole window, or - "same drawing area" - only as many cm as the smallest
+   *           measured screen has, centred. Then the same number of words fits on every screen.
+   * ----------------------------------------------------------------------- */
+  let PHYS = 1, AX0 = 0, AY0 = 0, AX1 = W, AY1 = H;
+  const BASE_MARGIN = CONFIG.margin, BASE_FLOAT = CONFIG.floatAmp;
+
+  function computeGeometry() {
+    W = innerWidth; H = innerHeight;
+    if (settings.pxPerCm) {                      // keep this window's size in cm up to date for the other screens
+      const wcm = +(W / settings.pxPerCm).toFixed(1), hcm = +(H / settings.pxPerCm).toFixed(1);
+      if (wcm !== settings.widthCm || hcm !== settings.heightCm) {
+        settings.widthCm = wcm; settings.heightCm = hcm; saveSettings();
+      }
+    }
+    const all = measuredScreens();
+    const ready = settings.pxPerCm && all.length >= 2;
+    PHYS = ready ? settings.pxPerCm / Math.max(...all.map(s => s.pxPerCm)) : 1;
+    AX0 = 0; AY0 = 0; AX1 = W; AY1 = H;
+    if (ready && shared.sameArea && all.every(s => s.widthCm && s.heightCm)) {
+      const aw = Math.min(W, Math.min(...all.map(s => s.widthCm)) * settings.pxPerCm);
+      const ah = Math.min(H, Math.min(...all.map(s => s.heightCm)) * settings.pxPerCm);
+      AX0 = (W - aw) / 2; AX1 = AX0 + aw; AY0 = (H - ah) / 2; AY1 = AY0 + ah;
+    }
+    CONFIG.margin = Math.round(BASE_MARGIN * PHYS);
+    CONFIG.gap = Math.max(4, Math.round(clamp(16 * shared.scale, 8, 16) * PHYS));
+    CONFIG.floatAmp = Math.min(BASE_FLOAT * PHYS, CONFIG.gap / 2 - 0.5);
+  }
 
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const easeOutCubic = t => 1 - Math.pow(1 - t, 3);
@@ -337,7 +501,7 @@
   let resizeTimer = 0;
   addEventListener('resize', () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => { W = innerWidth; H = innerHeight; layout(); }, 150);
+    resizeTimer = setTimeout(() => { geometryChanged(); }, 150);
   });
   addEventListener('contextmenu', e => e.preventDefault());
 
@@ -387,15 +551,15 @@
   // `placed` = [{x, y, w, h}] of bubbles already positioned in this pass.
   function findSpot(b, px, py, placed) {
     const m = CONFIG.margin, g = CONFIG.gap, eps = 0.5;
-    const minX = m + b.w / 2, maxX = W - m - b.w / 2;
-    const minY = m + b.h / 2, maxY = H - m - b.h / 2;
+    const minX = AX0 + m + b.w / 2, maxX = AX1 - m - b.w / 2;
+    const minY = AY0 + m + b.h / 2, maxY = AY1 - m - b.h / 2;
     if (minX > maxX || minY > maxY) return null;
 
     px = clamp(px, minX, maxX);
     py = clamp(py, minY, maxY);
     if (!collides(b, px, py, placed)) return { x: px, y: py };
 
-    const ax = clamp(W / H, 1, 2);   // on wide screens prefer spreading horizontally
+    const ax = clamp((AX1 - AX0) / (AY1 - AY0), 1, 2);   // on wide screens prefer spreading horizontally
     const dist = (x, y) => Math.hypot((x - px) / ax, y - py);
     let best = null, bestD = Infinity;
     const consider = (x, y) => {
@@ -421,7 +585,7 @@
     // 2) Spiral search around the preferred point, only as far as it can still beat (1).
     //    It gets sparser with distance: exact tight spots are already covered by (1).
     const step = CONFIG.searchStep;
-    const maxR = Math.min(bestD, Math.hypot(W / ax, H));
+    const maxR = Math.min(bestD, Math.hypot((AX1 - AX0) / ax, AY1 - AY0));
     for (let r = step; r < maxR; r += step * (1 + r / 400)) {
       const n = Math.max(8, Math.ceil((2 * Math.PI * r) / (step * (1 + r / 200))));
       for (let i = 0; i < n; i++) {
@@ -457,7 +621,7 @@
   }
 
   function layout() {
-    const cx = W / 2, cy = H / 2;
+    const cx = (AX0 + AX1) / 2, cy = (AY0 + AY1) / 2;
     for (let attempt = 0; attempt < 500; attempt++) {
       const byAge = alive().sort((a, b) => b.born - a.born);   // newest first
       if (!byAge.length) return;
@@ -475,7 +639,7 @@
       const g = CONFIG.gap, m = CONFIG.margin;
       const needed = byAge.reduce((s, b) => s + (b.w + g) * (b.h + g), 0);
       const zr = zoneRect();
-      const available = (W - 2 * m + g) * (H - 2 * m + g) - (zr ? zr.w * zr.h : 0);
+      const available = (AX1 - AX0 - 2 * m + g) * (AY1 - AY0 - 2 * m + g) - (zr ? zr.w * zr.h : 0);
 
       const targets = needed <= available && (
         // A: newest in the center, others close to where they were (keeps the scene stable)
@@ -494,8 +658,8 @@
           x0 = Math.min(x0, p.x - b.w / 2); x1 = Math.max(x1, p.x + b.w / 2);
           y0 = Math.min(y0, p.y - b.h / 2); y1 = Math.max(y1, p.y + b.h / 2);
         }
-        let sx = clamp(cx - (x0 + x1) / 2, m - x0, W - m - x1);
-        let sy = clamp(cy - (y0 + y1) / 2, m - y0, H - m - y1);
+        let sx = clamp(cx - (x0 + x1) / 2, AX0 + m - x0, AX1 - m - x1);
+        let sy = clamp(cy - (y0 + y1) / 2, AY0 + m - y0, AY1 - m - y1);
         // ... but never into the no-word zone: shift less, or not at all
         if (zr) {
           const fits = f => [...targets].every(([b, p]) => !collides(b, p.x + sx * f, p.y + sy * f, [zr]));
@@ -526,7 +690,7 @@
     stage.appendChild(el);
 
     const b = { id: nextId++, el, word: text, style: st, requested, size: 0, w: 0, h: 0,
-                tx: W / 2, ty: H / 2, dx: W / 2, dy: H / 2,
+                tx: (AX0 + AX1) / 2, ty: (AY0 + AY1) / 2, dx: (AX0 + AX1) / 2, dy: (AY0 + AY1) / 2,
                 born: performance.now(), dying: 0, phase: Math.random() * 6.283 };
     measure(b);
     bubbles.push(b);
@@ -534,13 +698,13 @@
     return b.id;
   }
 
-  // Font size on screen = requested size x CONFIG.scale; measures the bubble.
+  // Font size on screen = requested size x size factor x PHYS (real-size correction); measures the bubble.
   function measure(b) {
-    let fs = clamp(b.requested * CONFIG.scale, CONFIG.minFont, CONFIG.maxFont);
+    let fs = clamp(b.requested * CONFIG.scale * PHYS, CONFIG.minFont * PHYS, CONFIG.maxFont);
     b.el.style.fontSize = fs + 'px';
     let w = b.el.offsetWidth, h = b.el.offsetHeight;
-    // A word too big for the screen is scaled down to fit
-    const k = Math.min(1, (W - 2 * CONFIG.margin) / w, (H - 2 * CONFIG.margin) / h);
+    // A word too big for the drawing area is scaled down to fit
+    const k = Math.min(1, (AX1 - AX0 - 2 * CONFIG.margin) / w, (AY1 - AY0 - 2 * CONFIG.margin) / h);
     if (k < 1) {
       fs = Math.max(CONFIG.minFont, fs * k * 0.98);
       b.el.style.fontSize = fs + 'px';
@@ -549,17 +713,35 @@
     b.size = fs; b.w = w; b.h = h;
   }
 
-  // Size factor for all bubbles of this screen (also resizes the ones already shown).
+  // Size factor for all bubbles on ALL screens (also resizes the ones already shown).
   // The gap between bubbles shrinks with it (16 px at x1, at least 8 px), so more words fit.
   function setScale(factor) {
     const f = clamp(Number(factor) || 1, 0.2, 3);
-    CONFIG.scale = f;
-    CONFIG.gap = Math.round(clamp(16 * f, 8, 16));
-    for (const b of alive()) measure(b);
-    layout();
+    CONFIG.scale = shared.scale = f;
+    geometryChanged();
     return f;
   }
-  setScale(settings.scale);
+
+  // Screen size, measurement, size factor or "same area" changed (here or in the other window): re-measure all
+  function geometryChanged() {
+    computeGeometry();
+    for (const b of alive()) measure(b);
+    layout();
+    areaChanged();
+    syncPanel();
+  }
+
+  // The other screen's window saved something (its measurement, the size factor ...): follow it at once
+  addEventListener('storage', e => {
+    if (e.key === SHARED_KEY) {
+      const sh = readJSON(SHARED_KEY);
+      if (sh && Number.isFinite(sh.scale)) CONFIG.scale = shared.scale = sh.scale;
+      if (sh && typeof sh.sameArea === 'boolean') shared.sameArea = sh.sameArea;
+      geometryChanged();
+    } else if (e.key === null || (e.key.startsWith(SCREEN_PREFIX) && e.key !== STORE_KEY)) {
+      geometryChanged();
+    }
+  });
 
   function clear() {
     bubbles.forEach(removeBubble);
@@ -618,7 +800,9 @@
   window.Size = Size;
   window.addWord = addWord;
   window.WordBubbles = { addWord, clear, setLifetime, Style, Size, config: CONFIG,
-                         setScale: f => { settings.scale = setScale(f); saveSettings(); syncPanel(); },
+                         setScale: f => { setScale(f); saveShared(); },
+                         get realSize() { return { pxPerCm: settings.pxPerCm, phys: PHYS, cmPerUnit: cmPerUnit(),
+                                                   area: [AX0, AY0, AX1, AY1], screens: measuredScreens() }; },
                          setZone: z => { settings.zone = { ...settings.zone, ...z }; saveSettings(); zoneChanged(true); },
                          get zone() { return { ...settings.zone }; },
                          get count() { return alive().length; } };
@@ -644,6 +828,55 @@
     }
   }
   zoneChanged(false);
+
+  /* ------------------------ Real size: drawing area, ruler ------------------------ */
+
+  const areaEl = document.getElementById('area');
+  function areaChanged() {                     // outline of the drawing area (debug mode, only if smaller)
+    const smaller = AX1 - AX0 < W - 1 || AY1 - AY0 < H - 1;
+    areaEl.classList.toggle('on', smaller);
+    Object.assign(areaEl.style, { left: AX0 + 'px', top: AY0 + 'px', width: (AX1 - AX0) + 'px',
+                                  height: (AY1 - AY0) + 'px' });
+  }
+
+  // cm on screen per size unit (= 1 px of the size the bridge sends) - the same on every measured screen
+  function cmPerUnit() {
+    const all = measuredScreens();
+    if (!settings.pxPerCm || all.length < 2) return null;
+    return CONFIG.scale / Math.max(...all.map(s => s.pxPerCm));
+  }
+
+  CONFIG.scale = shared.scale;
+  computeGeometry();
+  areaChanged();
+
+  const ruler = document.getElementById('ruler');
+  const rulerBar = ruler.querySelector('.bar');
+  const rulerCm = document.getElementById('ruler-cm');
+  const rulerErr = document.getElementById('ruler-err');
+  function openRuler() {
+    ruler.classList.add('on');
+    rulerErr.textContent = '';
+    rulerCm.value = settings.pxPerCm ? (rulerBar.getBoundingClientRect().width / settings.pxPerCm).toFixed(1) : '';
+    setTimeout(() => rulerCm.focus(), 50);
+  }
+  function saveRuler() {
+    const cm = parseFloat(String(rulerCm.value).replace(',', '.'));
+    const px = rulerBar.getBoundingClientRect().width;
+    if (!(cm >= 5 && cm <= 1000)) { rulerErr.textContent = 'Please type the length in cm, e.g. 98.5'; return; }
+    settings.pxPerCm = px / cm;
+    settings.widthCm = settings.heightCm = null;          // recomputed from the window by computeGeometry
+    saveSettings();
+    ruler.classList.remove('on');
+    geometryChanged();
+  }
+  document.getElementById('ruler-save').addEventListener('click', saveRuler);
+  document.getElementById('ruler-cancel').addEventListener('click', () => ruler.classList.remove('on'));
+  rulerCm.addEventListener('keydown', e => {
+    e.stopPropagation();                               // typing digits must not trigger the D shortcut
+    if (e.key === 'Enter') saveRuler();
+    if (e.key === 'Escape') ruler.classList.remove('on');
+  });
 
   let drag = null;
   zoneEl.addEventListener('pointerdown', e => {
@@ -726,23 +959,38 @@
 
     resetBtn.addEventListener('click', clear);
 
-    // Size of all bubbles on this screen + the no-word zone (both saved per screen)
+    // Real size, size of all bubbles (shared by all screens), no-word zone (per screen)
     const scaleIn = document.getElementById('dbg-scale');
     const scaleVal = document.getElementById('dbg-scale-val');
     const zoneChk = document.getElementById('dbg-zone');
     const zoneReset = document.getElementById('dbg-zone-reset');
+    const realInfo = document.getElementById('dbg-real');
+    const sameArea = document.getElementById('dbg-same-area');
+    const f1 = v => v.toFixed(1);
     syncPanel = () => {
-      scaleIn.value = settings.scale;
-      scaleVal.textContent = '× ' + Number(settings.scale).toFixed(2);
+      scaleIn.value = shared.scale;
+      scaleVal.textContent = '× ' + Number(shared.scale).toFixed(2);
       zoneChk.checked = settings.zone.on;
       zoneReset.disabled = !settings.zone.on;
+      sameArea.checked = shared.sameArea;
+      const all = measuredScreens(), cpu = cmPerUnit();
+      const lines = all.map(sc => `<b>${sc.name}${sc.me ? ' (this one)' : ''}</b>: ${f1(sc.pxPerCm)} px/cm` +
+        (sc.widthCm ? `, window ${Math.round(sc.widthCm)} × ${Math.round(sc.heightCm)} cm` : ''));
+      if (!settings.pxPerCm) lines.push('<span class="warn">This screen is not measured yet.</span>');
+      if (all.length < 2) lines.push('<span class="warn">Measure BOTH screens - until then the sizes are ' +
+                                     'NOT the same in cm.</span>');
+      if (cpu) lines.push(`Same on every screen: size 40 → <b>${f1(40 * cpu)} cm</b> font size` +
+                          (PHYS < 0.999 ? ` (here × ${PHYS.toFixed(2)})` : ' (reference screen)'));
+      realInfo.innerHTML = lines.join('<br>');
     };
     syncPanel();
-    scaleIn.addEventListener('input', () => {
-      settings.scale = setScale(scaleIn.value);
-      syncPanel();
+    document.getElementById('dbg-measure').addEventListener('click', openRuler);
+    sameArea.addEventListener('change', () => {
+      shared.sameArea = sameArea.checked;
+      saveShared(); geometryChanged();
     });
-    scaleIn.addEventListener('change', saveSettings);
+    scaleIn.addEventListener('input', () => setScale(scaleIn.value));
+    scaleIn.addEventListener('change', saveShared);
     zoneChk.addEventListener('change', () => {
       settings.zone = { ...settings.zone, on: zoneChk.checked };
       saveSettings(); syncPanel(); zoneChanged(true);
@@ -766,13 +1014,88 @@
     }, 250);
   })();
 
+  /* ---------------- Overlays: survey QR code, card text (never both) ----------------
+   *  {"cmd":"overlay","mode":"survey"}  the bubbles fade out, the QR code appears in the top-left corner
+   *  {"cmd":"overlay","mode":"card"}    the same, with the text "Please read the next question from the card"
+   *  {"cmd":"overlay","mode":null}      back to the words (they were only hidden, not deleted)
+   *  Sent by the buttons on the listener page, or /survey and /card in the bridge console.
+   *  QR picture: display/survey-qr.png (also .svg/.jpg/.jpeg/.webp) - replace it to change the link.
+   *  Card text:  display/card-text.txt (line breaks are kept) - edit it to change the text; without the file
+   *              CONFIG.cardText is shown. Both files are loaded fresh every time, no restart needed.
+   *  Sizes: QR CONFIG.surveyQrCm cm, text CONFIG.cardTextCm cm when the screen is measured (the same on both TVs),
+   *         otherwise 40 % / 7.5 % of the screen height.
+   * ------------------------------------------------------------------------ */
+  CONFIG.surveyQrCm = 20;
+  CONFIG.cardTextCm = 4.5;
+  CONFIG.cardText = 'Please read the next question from the card';
+  const surveyEl = document.getElementById('survey');
+  const surveyImg = document.getElementById('survey-img');
+  const surveyMissing = document.getElementById('survey-missing');
+  const cardEl = document.getElementById('card');
+  const QR_FILES = ['survey-qr.png', 'survey-qr.svg', 'survey-qr.jpg', 'survey-qr.jpeg', 'survey-qr.webp'];
+  const OVERLAYS = ['survey', 'card'];
+  let overlay = null;
+  const cornerPad = () => Math.round(Math.max(24, Math.min(W, H) * 0.04));
+
+  function placeSurvey() {
+    let qr = settings.pxPerCm ? CONFIG.surveyQrCm * settings.pxPerCm : H * 0.4;
+    qr = Math.round(clamp(qr, 120, Math.min(H * 0.6, W * 0.4)));
+    const pad = cornerPad();
+    Object.assign(surveyEl.style, { left: pad + 'px', top: pad + 'px', fontSize: Math.round(qr * 0.17) + 'px' });
+    const box = surveyEl.querySelector('.qr');
+    box.style.width = box.style.height = qr + 'px';
+  }
+
+  function placeCard() {
+    const fs = Math.round(clamp(settings.pxPerCm ? CONFIG.cardTextCm * settings.pxPerCm : H * 0.075, 24, H * 0.12));
+    const pad = cornerPad();
+    Object.assign(cardEl.style, { left: pad + 'px', top: pad + 'px', fontSize: fs + 'px',
+                                  maxWidth: Math.round(W * 0.6) + 'px' });
+  }
+
+  function loadQr(i = 0) {               // fresh every time (no cache): a replaced file shows up at once
+    if (i >= QR_FILES.length) {
+      surveyEl.classList.add('noimg');
+      surveyMissing.textContent = 'QR picture missing: put it into the display folder as survey-qr.png';
+      return;
+    }
+    surveyImg.onerror = () => loadQr(i + 1);
+    surveyImg.onload = () => surveyEl.classList.remove('noimg');
+    surveyImg.src = QR_FILES[i] + '?t=' + Date.now();
+  }
+
+  function loadCardText() {
+    cardEl.textContent = CONFIG.cardText;
+    fetch('card-text.txt?t=' + Date.now(), { cache: 'no-store' })
+      .then(r => r.ok ? r.text() : Promise.reject())
+      .then(t => { t = t.trim(); if (t) cardEl.textContent = t; })
+      .catch(() => { /* no file (or opened as file://): the default text stays */ });
+  }
+
+  function setOverlay(mode) {
+    mode = OVERLAYS.includes(mode) ? mode : null;
+    if (mode === overlay) return;
+    overlay = mode;
+    if (mode === 'survey') { placeSurvey(); loadQr(); }
+    if (mode === 'card') { placeCard(); loadCardText(); }
+    for (const m of OVERLAYS) document.body.classList.toggle(m, m === mode);
+    document.body.classList.toggle('overlay', !!mode);
+  }
+  addEventListener('resize', () => {
+    if (overlay === 'survey') placeSurvey();
+    if (overlay === 'card') placeCard();
+  });
+  window.WordBubbles.setOverlay = setOverlay;
+  window.WordBubbles.setSurvey = show => setOverlay(show ? 'survey' : null);
+
   /* ---------------- Optional: demo mode and WebSocket input ----------------
    *  index.html?demo          — a random word every 1.2 s
    *  index.html?demo=500      — every 500 ms
    *  index.html?ws=ws://localhost:8765
    *      — receive JSON {"word":"...","style":"FRIENDLY","size":40}
    *        (or an array of such objects) from an external program
-   *      — control messages: {"cmd":"clear"}, {"cmd":"lifetime","seconds":10}
+   *      — control messages: {"cmd":"clear"}, {"cmd":"lifetime","seconds":10},
+   *        {"cmd":"overlay","mode":"survey"|"card"|null}
    *  When the page is opened from the bridge itself (http://localhost:8765)
    *  it connects to the bridge automatically, no ?ws= needed.
    *  index.html?ws=...&speaker=A
@@ -795,7 +1118,9 @@
   if (onlySpeaker) document.title = `Word Bubbles – ${onlySpeaker}`;   // window title: which monitor it belongs on
   const handle = m => {
     if (!m || typeof m !== 'object') return;
-    if (m.cmd === 'clear') clear();
+    if (m.cmd === 'overlay') setOverlay(m.mode);
+    else if (m.cmd === 'survey') setOverlay(m.show ? 'survey' : null);
+    else if (m.cmd === 'clear') clear();
     else if (m.cmd === 'lifetime') setLifetime(m.seconds);
     else if (onlySpeaker && m.speaker && String(m.speaker).toUpperCase() !== onlySpeaker) return;   // the other person's word
     else addWord(m.word, m.style, m.size);
