@@ -1,0 +1,14 @@
+{"time": "2026-12-06T15:20:43.201", "event": "start", "mode": "final", "listener": "ws://localhost:8766", "analyzer": "claude", "claude_model": "claude-haiku-5-5", "claude_prompt": "D:\\Файлы\\Поездка Германия (Артурик)\\Dokuments\\Studium\\WiSe 26-27\\Hands On HCI\\word-bubbles\\word-bubbles\\beauty-group-project\\bridge\\claude_prompt.md", "claude_prompt_version": "e127ca8c776c", "custom_words": "D:\\Файлы\\Поездка Германия (Артурик)\\Dokuments\\Studium\\WiSe 26-27\\Hands On HCI\\word-bubbles\\word-bubbles\\beauty-group-project\\bridge\\custom_words.json", "vader_words": 7506, "nrc_words": 14154, "settings": {"min_strength": 1.0, "max_words": 3, "cooldown": 5.0, "size_scale": 1.0, "lookahead": 2, "min_word_conf": 0.5, "context": 6, "claude_timeout": 5.0}}
+{"time": "2026-12-06T15:21:02.397", "event": "command", "cmd": "survey", "show": true}
+{"time": "2026-12-06T15:21:21.027", "event": "command", "cmd": "survey", "show": false}
+{"time": "2026-12-06T15:21:22.242", "event": "command", "cmd": "survey", "show": true}
+{"time": "2026-12-06T15:21:22.998", "event": "command", "cmd": "clear", "source": "panel"}
+{"time": "2026-12-06T15:21:24.633", "event": "command", "cmd": "survey", "show": false}
+{"time": "2026-12-06T15:21:26.057", "event": "command", "cmd": "survey", "show": true}
+{"time": "2026-12-06T15:21:26.501", "event": "command", "cmd": "survey", "show": false}
+{"time": "2026-12-06T15:21:26.932", "event": "command", "cmd": "survey", "show": true}
+{"time": "2026-12-06T15:21:27.533", "event": "command", "cmd": "survey", "show": false}
+{"time": "2026-12-06T15:21:28.464", "event": "command", "cmd": "survey", "show": true}
+{"time": "2026-12-06T15:21:29.277", "event": "command", "cmd": "survey", "show": false}
+{"time": "2026-12-06T15:21:33.214", "event": "claude_usage", "requests": 1, "failures": 0, "input_tokens": 2464, "output_tokens": 139, "cost_usd_estimate": 0.0003159}
+{"time": "2026-12-06T15:21:33.215", "event": "stop"}

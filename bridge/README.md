@@ -202,6 +202,10 @@ i am not happy with this
 | `/clear` | Remove all bubbles (e.g. between two pairs of participants) |
 | `/pause`, `/resume` | Stop / continue showing words (words are still logged) |
 | `/lifetime 10` | Bubbles disappear after 10 s; `/lifetime 0` = never |
+| `/survey`, `/survey on`, `/survey off` | Show / hide the survey QR code on all screens (same as the button on the listener page). While shown, words are logged with `"reason": "survey"` but not shown |
+| `/card`, `/card on`, `/card off` | The same for "Please read the next question from the card" (`"reason": "card"`). Only one of QR code / card text at a time: showing one hides the other |
+| `/play` | Start the next study condition / continue a paused one (same as ▶ Play on the listener page) |
+| `/status` | Print the session: ID, order, running condition, time left |
 | `/quit` | Stop |
 
 ### Options
@@ -211,6 +215,7 @@ i am not happy with this
 | `--listener URL` | ws://localhost:8766 | Where the listener is |
 | `--type` | off | Test mode without listener |
 | `--mode live\|final` | live | When words appear |
+| `--condition-minutes N` | 5 | Length of each study condition (C0 / C1 / C2); e.g. 0.2 to test |
 | `--min-strength` | 1.0 | Ignore lexicon words weaker than this (VADER scale 0–4) |
 | `--max-words` | 3 | Max. bubbles per sentence |
 | `--cooldown` | 5 | Seconds before the same word may appear again |
@@ -255,3 +260,21 @@ a small VADER subset and a small NRC file in the real format. Tested: the analys
 crosstalk handling together with the listener's calibration, two display windows in a real (headless) browser,
 console commands, test mode, start and stop through `start.py`.
 **Not yet tested with the full VADER and NRC lexicons and real speech** — do a pilot session first.
+
+### Control panel and pictures
+
+- `ws://localhost:8765/control` — control panel connection (the button row on the listener page
+  `http://localhost:8766/?bridge=ws://localhost:8765`). It sends `{"cmd":"overlay","mode":"survey","toggle":true}`,
+  the same with `"card"`, `{"cmd":"overlay","mode":null}` and `{"cmd":"clear"}`; it receives the current state
+  `{"cmd":"overlay","mode":"survey"}` (`"card"` / `null`) and never words.
+- The overlay state is sent to every screen that connects, so a reloaded window shows it too.
+- Study session (session bar on the listener page): the panel sends `{"cmd":"session","action":...}` with
+  `set_order` (`"order":["C2","C0","C1"]`, `"how":"manual"|"shuffle"`; only before the first Play), `set_id`
+  (`"session_id":"P07"`), `play`, `pause`, `reset`. After every command (and to a panel that connects) the bridge
+  sends `{"cmd":"session","phase":"setup"|"running"|"paused"|"break"|"finished","order":[...],"index":0,
+  "condition":"C2","next":"C0","remaining":287.4,"duration":300,"session_id":"P07",...}`; the panel counts the
+  timer down itself. The timer runs in the bridge (`Session` class, `Bridge.session_*`): at the end it logs
+  `condition_end`, clears the screens and shows the survey QR code. `Bridge.show()` lets words through only while
+  a C1 condition is running (before the first Play: always, as before).
+- Files in the display folder are served at the top level: `http://localhost:8765/survey-qr.png`,
+  `/card-text.txt` (png, jpg, jpeg, svg, webp, gif, txt; no subfolders).

@@ -1059,16 +1059,16 @@ MONITOR_HTML = r"""<!doctype html>
   :root { --bg:#0f1115; --panel:#14171d; --line:#232833; --text:#e6e8ec; --dim:#8b93a5; --faint:#5f6778;
           --ok:#2a9d8f; --warn:#e9c46a; --bad:#e76f51; }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
-  header { height:44px; padding:0 16px; display:flex; gap:18px; align-items:center; border-bottom:1px solid var(--line);
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;
+         height:100vh; display:flex; flex-direction:column; }
+  header { flex:none; height:44px; padding:0 16px; display:flex; gap:18px; align-items:center; border-bottom:1px solid var(--line);
            color:var(--dim); font-size:13px; }
   header b { color:var(--text); font-size:14px; }
   #conn::before { content:"●"; margin-right:6px; color:var(--bad); }
   #conn.on::before { color:var(--ok); }
-  #warn { display:none; padding:10px 16px; background:#3a1d17; color:#ffd2c4; border-bottom:1px solid var(--bad); font-size:14px; }
-  #cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:1px; background:var(--line);
-          height:calc(100vh - 44px); }
-  body.warned #cols { height:calc(100vh - 44px - var(--warnh, 44px)); }
+  #warn { flex:none; display:none; padding:10px 16px; background:#3a1d17; color:#ffd2c4; border-bottom:1px solid var(--bad); font-size:14px; }
+  #cols { flex:1; min-height:0; display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:1px;
+          background:var(--line); }
   .col { background:var(--bg); display:flex; flex-direction:column; min-height:0; }
   .head { padding:12px 16px; display:flex; align-items:center; gap:12px; background:var(--panel); border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .name { font-weight:700; font-size:20px; min-width:28px; }
@@ -1089,10 +1089,70 @@ MONITOR_HTML = r"""<!doctype html>
   .meta { font-size:11px; margin-left:8px; color:var(--faint); }
   .low { color:var(--warn); }
   .empty { color:var(--faint); padding:40px 16px; }
+  /* control of the screens (via the bridge): survey QR code, clear */
+  .ctl { margin-left:auto; display:flex; align-items:center; gap:10px; }
+  #bconn { font-size:12px; }
+  #bconn::before { content:"●"; margin-right:6px; color:var(--bad); }
+  #bconn.on::before { color:var(--ok); }
+  .ctl button { font:600 13px/1 system-ui,-apple-system,"Segoe UI",sans-serif; padding:7px 14px; border-radius:6px;
+                border:1px solid var(--line); background:#1d212a; color:var(--text); cursor:pointer; }
+  .ctl button:hover:not(:disabled) { border-color:var(--dim); }
+  .ctl button:disabled { opacity:.4; cursor:default; }
+  .ctl button.on { background:var(--warn); border-color:var(--warn); color:#111; }
+  /* study session: order of the conditions + timer (state lives in the bridge) */
+  #session { flex:none; display:flex; align-items:center; gap:18px; padding:10px 16px; background:var(--panel);
+             border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  #session.off { opacity:.45; pointer-events:none; }
+  #session .lbl { font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); display:block; }
+  #session input { font:600 14px system-ui,sans-serif; width:110px; padding:6px 8px; border-radius:6px;
+                   border:1px solid var(--line); background:#1d212a; color:var(--text); }
+  #session button { font:600 13px/1 system-ui,-apple-system,"Segoe UI",sans-serif; padding:8px 14px; border-radius:6px;
+                    border:1px solid var(--line); background:#1d212a; color:var(--text); cursor:pointer; }
+  #session button:hover:not(:disabled) { border-color:var(--dim); }
+  #session button:disabled { opacity:.35; cursor:default; }
+  #orderbox { display:flex; align-items:center; gap:8px; }
+  #order { display:flex; gap:6px; }
+  .chip { display:flex; align-items:center; gap:6px; padding:5px 8px; border-radius:8px; border:1px solid var(--line);
+          background:#1a1e26; font-size:13px; white-space:nowrap; }
+  .chip .n { color:var(--faint); font-variant-numeric:tabular-nums; }
+  .chip b { font-size:14px; }
+  .chip .nm { color:var(--dim); }
+  .chip .ni { color:var(--warn); font-size:11px; }
+  .chip button { padding:2px 6px !important; font-size:12px !important; }
+  .chip.done { opacity:.45; } .chip.done b::after { content:" ✓"; color:var(--ok); }
+  .chip.current { border-color:var(--ok); background:#173a35; }
+  .chip.current.paused { border-color:var(--warn); background:#3a3317; }
+  .chip.next { border-style:dashed; border-color:var(--dim); }
+  #timerbox { flex:1; min-width:0; display:flex; align-items:center; gap:14px; padding:2px 14px; border-radius:10px;
+              transition:background .3s; }
+  #timer { font:700 46px/1 ui-monospace,"SF Mono",Consolas,monospace; font-variant-numeric:tabular-nums; min-width:150px; }
+  #timer.low { color:var(--warn); } #timer.zero { color:var(--bad); } #timer.paused { color:var(--warn); animation:blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity:.35; } }
+  #phase { font-size:14px; min-width:0; } #phase small { display:block; color:var(--dim); font-size:12px; }
+  #timerbox.alert { background:#3a1d17; }
+  #sbtns { flex:none; margin-left:auto; display:flex; gap:8px; }
+  #play { background:var(--ok) !important; border-color:var(--ok) !important; color:#fff !important; font-size:15px !important;
+          padding:10px 18px !important; }
 </style></head>
 <body>
-<header><b>Listener</b><span id="conn">connecting</span><span id="sess"></span><span id="model"></span></header>
+<header><b>Listener</b><span id="conn">connecting</span><span id="sess"></span><span id="model"></span>
+<span class="ctl"><span id="bconn">screens: connecting</span>
+<button id="clear" disabled title="Remove all words from both screens">Clear screens</button>
+<button id="card" disabled title="Show / hide 'Please read the next question from the card' on both screens">Show card text</button>
+<button id="survey" disabled title="Show / hide the survey QR code on both screens">Show survey QR</button></span></header>
 <div id="warn"></div>
+<div id="session" class="off">
+  <label><span class="lbl">Session / pair ID</span><input id="sid" placeholder="e.g. P07" maxlength="40"></label>
+  <div><span class="lbl">Order of the conditions</span>
+    <div id="orderbox"><div id="order"></div>
+      <button id="shuffle" title="Random order of C0 / C1 / C2 (only before the first Play)">Shuffle</button></div></div>
+  <div id="timerbox"><div id="timer">5:00</div><div id="phase">bridge not running</div></div>
+  <div id="sbtns">
+    <button id="play" title="Start the next condition (or continue a paused one)">▶ Play</button>
+    <button id="spause" title="Stop the timer of the running condition; no words are shown while paused">Pause</button>
+    <button id="sreset" title="Back to 'not started' (the order is kept)">Reset session</button>
+  </div>
+</div>
 <div id="cols"><div class="empty">Waiting for the listener…</div></div>
 <script>
 (() => {
@@ -1180,6 +1240,132 @@ MONITOR_HTML = r"""<!doctype html>
     };
   }
   connect();
+
+  // ---- Control of the screens: a WebSocket to the bridge (not the listener) ----
+  // ?bridge=ws://host:port overrides the address; start.py passes it.
+  const bridgeUrl = (new URLSearchParams(location.search).get('bridge') || `ws://${location.hostname}:8765`)
+                    .replace(/\/+$/, '') + '/control';
+  const surveyBtn = document.getElementById('survey'), cardBtn = document.getElementById('card');
+  const clearBtn = document.getElementById('clear'), bconn = document.getElementById('bconn');
+  const buttons = [clearBtn, cardBtn, surveyBtn];
+  let bws = null;
+  // Only one overlay at a time: the bridge switches the other one off and reports the current state
+  const showOverlay = mode => {
+    surveyBtn.classList.toggle('on', mode === 'survey');
+    surveyBtn.textContent = mode === 'survey' ? 'QR code is shown – back to words' : 'Show survey QR';
+    cardBtn.classList.toggle('on', mode === 'card');
+    cardBtn.textContent = mode === 'card' ? 'Card text is shown – back to words' : 'Show card text';
+  };
+  function connectBridge() {
+    bws = new WebSocket(bridgeUrl);
+    bws.onopen = () => { bconn.textContent = 'screens: connected'; bconn.className = 'on';
+                         buttons.forEach(b => b.disabled = false); sessionBox.classList.remove('off'); };
+    bws.onclose = () => { bconn.textContent = 'screens: bridge not running'; bconn.className = '';
+                          buttons.forEach(b => b.disabled = true); sessionBox.classList.add('off');
+                          phaseEl.textContent = 'bridge not running'; setTimeout(connectBridge, 2000); };
+    bws.onmessage = m => {
+      let ev; try { ev = JSON.parse(m.data); } catch (e) { return; }
+      if (ev.cmd === 'overlay') showOverlay(ev.mode);
+      else if (ev.cmd === 'session') showSession(ev);
+    };
+  }
+  const sendBridge = obj => { if (bws && bws.readyState === 1) bws.send(JSON.stringify(obj)); };
+  surveyBtn.onclick = () => sendBridge({ cmd: 'overlay', mode: 'survey', toggle: true });
+  cardBtn.onclick = () => sendBridge({ cmd: 'overlay', mode: 'card', toggle: true });
+  clearBtn.onclick = () => sendBridge({ cmd: 'clear' });
+
+  // ---- Study session: order of C0 / C1 / C2, Play, timer. The bridge keeps the state (a reloaded page gets it
+  //      back); this page only shows it and sends {"cmd":"session","action":...}.
+  const sessionBox = document.getElementById('session'), orderEl = document.getElementById('order');
+  const timerBox = document.getElementById('timerbox'), timerEl = document.getElementById('timer');
+  const phaseEl = document.getElementById('phase'), sidEl = document.getElementById('sid');
+  const playBtn = document.getElementById('play'), pauseBtn = document.getElementById('spause');
+  const resetBtn = document.getElementById('sreset'), shuffleBtn = document.getElementById('shuffle');
+  let ses = null, endsAt = 0;                       // endsAt: performance.now() at which the running condition ends
+  const fmt = s => { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+  const nameOf = c => c + ' ' + (ses.names[c] || '');
+  const sendSession = (action, extra) => sendBridge({ cmd: 'session', action, ...extra });
+
+  function showSession(s) {
+    const before = ses && ses.phase;
+    ses = s;
+    endsAt = performance.now() + s.remaining * 1000;
+    if (document.activeElement !== sidEl) sidEl.value = s.session_id || '';
+    const setup = s.phase === 'setup', n = s.order.length;
+    orderEl.replaceChildren(...s.order.map((c, i) => {
+      const chip = $('div', 'chip');
+      if (i < s.index || (i === s.index && (s.phase === 'break' || s.phase === 'finished'))) chip.classList.add('done');
+      if (i === s.index && (s.phase === 'running' || s.phase === 'paused')) chip.classList.add('current');
+      if (s.phase === 'paused' && i === s.index) chip.classList.add('paused');
+      if (s.next === c) chip.classList.add('next');
+      chip.append($('span', 'n', (i + 1) + '.'), $('b', '', c), $('span', 'nm', s.names[c]));
+      if (s.not_implemented.includes(c)) { chip.append($('span', 'ni', '(not impl.)'));
+                                           chip.title = 'Random words are not implemented yet: the screens stay empty'; }
+      if (setup) {
+        const left = $('button', '', '◀'), right = $('button', '', '▶');
+        left.disabled = i === 0; right.disabled = i === n - 1;
+        left.title = 'Earlier'; right.title = 'Later';
+        left.onclick = () => move(i, -1); right.onclick = () => move(i, +1);
+        chip.prepend(left); chip.append(right);
+      }
+      return chip;
+    }));
+    shuffleBtn.style.display = setup ? '' : 'none';
+    const ni = c => s.not_implemented.includes(c) ? ' – not implemented yet, screens stay empty' : '';
+    const pos = `${s.index + 1}/${n}`;
+    phaseEl.replaceChildren();
+    if (setup) phaseEl.append(`Not started · ${n} conditions × ${+(s.duration / 60).toFixed(2)} min`,
+                              $('small', '', 'Set the order (or Shuffle), then Play'));
+    else if (s.phase === 'running') phaseEl.append(`Condition ${pos}: ${nameOf(s.condition)}`,
+                                                    $('small', '', 'running' + ni(s.condition)));
+    else if (s.phase === 'paused') phaseEl.append(`PAUSED · condition ${pos}: ${nameOf(s.condition)}`,
+                                                   $('small', '', 'no words while paused – Play continues'));
+    else if (s.phase === 'break') phaseEl.append(`Condition ${pos} over – survey QR is shown`,
+                                                  $('small', '', `Then "Show card text", then Play → ${nameOf(s.next)}`));
+    else phaseEl.append('Session finished', $('small', '', 'survey QR is shown · Reset for a new session'));
+    playBtn.disabled = !(setup || s.phase === 'break' || s.phase === 'paused');
+    playBtn.textContent = s.phase === 'paused' ? '▶ Continue' : s.phase === 'running' ? 'running…'
+                        : s.phase === 'finished' ? 'finished' : `▶ Play ${s.next} (${s.index + 2}/${n})`;
+    pauseBtn.disabled = s.phase !== 'running';
+    resetBtn.disabled = setup;
+    if (s.phase === 'break' || s.phase === 'finished') {
+      if (before === 'running') timerBox.classList.add('alert');      // time is up: catch the experimenter's eye
+    } else timerBox.classList.remove('alert');
+    tick();
+  }
+
+  function tick() {
+    if (!ses) return;
+    const running = ses.phase === 'running';
+    const left = running ? (endsAt - performance.now()) / 1000 : ses.remaining;
+    timerEl.textContent = (ses.phase === 'break' || ses.phase === 'finished') ? '0:00' : fmt(left);
+    timerEl.className = ses.phase === 'paused' ? 'paused'
+                      : (ses.phase === 'break' || ses.phase === 'finished' || (running && left <= 0)) ? 'zero'
+                      : (running && left <= 30) ? 'low' : '';
+  }
+  setInterval(tick, 200);
+
+  function move(i, d) {
+    const o = ses.order.slice(), j = i + d;
+    [o[i], o[j]] = [o[j], o[i]];
+    sendSession('set_order', { order: o, how: 'manual' });
+  }
+  shuffleBtn.onclick = () => {
+    const o = ses.order.slice();
+    for (let i = o.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [o[i], o[j]] = [o[j], o[i]]; }
+    sendSession('set_order', { order: o, how: 'shuffle' });
+  };
+  sidEl.onchange = () => sendSession('set_id', { session_id: sidEl.value });
+  sidEl.onkeydown = e => { if (e.key === 'Enter') sidEl.blur(); };
+  playBtn.onclick = () => sendSession('play');
+  pauseBtn.onclick = () => sendSession('pause');
+  resetBtn.onclick = () => {
+    const msg = ses.phase === 'running' || ses.phase === 'paused'
+      ? `Condition ${ses.condition} is still running. Stop it and reset the whole session?`
+      : 'Reset the session (back to "not started")?';
+    if (confirm(msg)) sendSession('reset');
+  };
+  connectBridge();
 })();
 </script>
 </body></html>

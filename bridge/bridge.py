@@ -12,7 +12,16 @@ Bridge - module 3 of Word Bubbles.
 
 Open the screens:  http://localhost:8765/?ws=ws://localhost:8765&speaker=A   (behind person A; &speaker=B behind B)
 
-Console commands while running:  /clear  /pause  /resume  /lifetime <seconds>  /quit
+Console commands while running:  /clear  /pause  /resume  /lifetime <seconds>  /survey  /card  /play  /status  /quit
+(/survey = show / hide the survey QR code, /card = show / hide "please read the next question from the card";
+ only one of them at a time; also buttons on the listener page http://localhost:8766)
+
+Study conditions (session bar on the listener page): the experimenter chooses the order of C0 / C1 / C2 (or Shuffle),
+then Play starts the next condition for --condition-minutes (default 5). When the time is up the survey QR code
+appears; the card and the next Play are done by hand.
+    C0  No words             nothing on the screens (words are still recognised and logged)
+    C1  Authentic keywords   the words the person really said (as before)
+    C2  Random keywords      NOT IMPLEMENTED YET - for now the screens stay empty like C0
 """
 from __future__ import annotations
 
@@ -112,12 +121,93 @@ async def ws_client_messages(url: str):
         writer.close()
 
 
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml",
+               ".webp": "image/webp", ".gif": "image/gif", ".txt": "text/plain; charset=utf-8"}
+OVERLAYS = {"survey": "survey QR code", "card": "'read the next question from the card'"}
+
+# --- Study conditions ------------------------------------------------------------------------
+CONDITIONS = {"C0": "No words", "C1": "Authentic keywords", "C2": "Random keywords"}
+SHOWS_SAID_WORDS = {"C0": False, "C1": True, "C2": False}   # C2: random words are not implemented yet -> empty
+NOT_IMPLEMENTED = ["C2"]
+
+
+class Session:
+    """Order of the conditions + timer of one study session. Only the state; the Bridge acts on it.
+
+    phase  "setup"     not started yet: the order and the duration can still be changed
+           "running"   condition order[index] is running, the timer counts down
+           "paused"    the same condition, timer stopped (no words shown)
+           "break"     condition order[index] is over (survey / card), Play starts the next one
+           "finished"  all conditions are over
+    """
+
+    def __init__(self, duration: float):
+        self.duration = duration
+        self.order = list(CONDITIONS)
+        self.session_id = ""
+        self.index = -1
+        self.phase = "setup"
+        self.ends_at = 0.0            # time.monotonic() at which the running condition ends
+        self.left = 0.0               # seconds left while paused
+        self.timer: asyncio.TimerHandle | None = None
+
+    @property
+    def started(self) -> bool:
+        return self.phase != "setup"
+
+    @property
+    def condition(self) -> str | None:
+        """The condition that is running (or paused) now; None before, between and after the conditions."""
+        return self.order[self.index] if self.phase in ("running", "paused") else None
+
+    @property
+    def next_condition(self) -> str | None:
+        return self.order[self.index + 1] if self.index + 1 < len(self.order) else None
+
+    def remaining(self) -> float:
+        if self.phase == "running":
+            return max(0.0, self.ends_at - time.monotonic())
+        if self.phase == "paused":
+            return self.left
+        return self.duration if self.phase == "setup" else 0.0
+
+    def state(self) -> dict:
+        return {"cmd": "session", "phase": self.phase, "order": self.order, "index": self.index,
+                "condition": self.condition, "next": self.next_condition if self.phase in ("setup", "break") else None,
+                "remaining": round(self.remaining(), 2), "duration": self.duration, "session_id": self.session_id,
+                "names": CONDITIONS, "not_implemented": NOT_IMPLEMENTED}
+
+
 class Screens:
-    """HTTP + WebSocket server for the display pages (module 1)."""
+    """HTTP + WebSocket server for the display pages (module 1).
+    Also serves pictures / texts from the page's folder (display/survey-qr.png, display/card-text.txt) and takes
+    commands from the control panel (the listener page connects to ws://.../control and sends
+    {"cmd": "overlay", "mode": "survey"}, {"cmd": "overlay", "mode": "card"} or {"cmd": "overlay", "mode": null}).
+    An overlay replaces the words on all screens; there is never more than one."""
 
     def __init__(self, page: Path):
         self.page = page
-        self.clients: set[asyncio.StreamWriter] = set()
+        self.clients: set[asyncio.StreamWriter] = set()     # display pages: words + commands
+        self.controls: set[asyncio.StreamWriter] = set()    # control panels: only the state
+        self.overlay: str | None = None                     # None = words, "survey" = QR code, "card" = card text
+        self.on_command = None                              # set by Bridge: callable(dict)
+        self.control_state = None                           # set by Bridge: callable() -> dict (session + timer)
+
+    def state(self) -> dict:
+        return {"cmd": "overlay", "mode": self.overlay}
+
+    def _send_to(self, writers: set, obj: dict) -> None:
+        frame = ws_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+        for w in list(writers):
+            try:
+                w.write(frame)
+            except Exception:  # noqa: BLE001
+                writers.discard(w)
+
+    def set_overlay(self, mode: str | None) -> None:
+        self.overlay = mode
+        self._send_to(self.clients, self.state())
+        self._send_to(self.controls, self.state())
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -130,8 +220,12 @@ class Screens:
         headers = {k.strip().lower(): v.strip() for k, _, v in (ln.partition(":") for ln in lines[1:]) if v}
         key = headers.get("sec-websocket-key")
         if not key:
+            picture = self.page.parent / path.lstrip("/")
             if path in ("/", "/index.html", "/interface.html") and self.page.exists():
                 body, ctype, status = self.page.read_bytes(), "text/html; charset=utf-8", "200 OK"
+            elif (re.fullmatch(r"/[\w.-]+", path) and picture.suffix.lower() in IMAGE_TYPES
+                  and picture.is_file()):          # e.g. /survey-qr.png -> display/survey-qr.png (no subfolders)
+                body, ctype, status = picture.read_bytes(), IMAGE_TYPES[picture.suffix.lower()], "200 OK"
             else:
                 body, ctype, status = b"Not found\n", "text/plain", "404 Not Found"
             writer.write(f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
@@ -145,8 +239,13 @@ class Screens:
         writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
         await writer.drain()
-        self.clients.add(writer)
-        say(f"[screens] display connected ({len(self.clients)} open)")
+        control = path.rstrip("/") == "/control"
+        group, what = (self.controls, "control panel") if control else (self.clients, "display")
+        group.add(writer)
+        self._send_to({writer}, self.state())          # a (re)connecting screen shows the QR code if it is on
+        if control and self.control_state:
+            self._send_to({writer}, self.control_state())   # a reloaded panel shows the running condition + timer
+        say(f"[screens] {what} connected ({len(group)} open)")
         try:
             while True:
                 opcode, payload = await ws_read(reader)
@@ -154,23 +253,28 @@ class Screens:
                     break
                 if opcode == 0x9:
                     writer.write(ws_frame(0xA, payload))
+                elif opcode == 0x1 and self.on_command:
+                    try:
+                        msg = json.loads(payload.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(msg, dict) and msg.get("cmd"):
+                        self.on_command(msg)
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         finally:
-            self.clients.discard(writer)
+            group.discard(writer)
             try:
                 writer.close()
             except Exception:  # noqa: BLE001
                 pass
-            say(f"[screens] display disconnected ({len(self.clients)} open)")
+            say(f"[screens] {what} disconnected ({len(group)} open)")
 
     def send(self, obj: dict) -> None:
-        frame = ws_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
-        for w in list(self.clients):
-            try:
-                w.write(frame)
-            except Exception:  # noqa: BLE001
-                self.clients.discard(w)
+        self._send_to(self.clients, obj)
+
+    def send_control(self, obj: dict) -> None:
+        self._send_to(self.controls, obj)
 
 
 # ============================================================================
@@ -188,11 +292,16 @@ class Bridge:
         self.last_shown: dict[str, float] = {}
         self.typed = 0
         self.quit = asyncio.Event()
+        self.session = Session(args.condition_minutes * 60)
+        screens.on_command = self.on_command
+        screens.control_state = self.session.state
 
     def log(self, **rec) -> None:
         if self.logfile:
-            self.logfile.write(json.dumps({"time": dt.datetime.now().isoformat(timespec="milliseconds"), **rec},
-                                          ensure_ascii=False) + "\n")
+            head = {"time": dt.datetime.now().isoformat(timespec="milliseconds")}
+            if self.session.started and "condition" not in rec:
+                head["condition"] = self.session.condition     # None = between the conditions (survey / card)
+            self.logfile.write(json.dumps({**head, **rec}, ensure_ascii=False) + "\n")
             self.logfile.flush()
 
     def utt(self, uid: str) -> dict:
@@ -302,6 +411,18 @@ class Bridge:
         if self.paused:
             self.log(event="word", **info, repeats=repeats, shown=False, reason="paused")
             return False
+        ses = self.session
+        if ses.started:                  # study session: only a running condition that shows the said words
+            why = {"paused": "condition_paused", "break": "between_conditions", "finished": "session_finished"}
+            if ses.phase in why:
+                self.log(event="word", **info, repeats=repeats, shown=False, reason=why[ses.phase])
+                return False
+            if not SHOWS_SAID_WORDS[ses.condition]:
+                self.log(event="word", **info, repeats=repeats, shown=False, reason=f"condition_{ses.condition}")
+                return False
+        if self.screens.overlay:         # QR code / card text on the screens: no words until it is hidden again
+            self.log(event="word", **info, repeats=repeats, shown=False, reason=self.screens.overlay)
+            return False
         if now - self.last_shown.get(c.key, -1e9) < self.args.cooldown:
             self.log(event="word", **info, repeats=repeats, shown=False, reason="cooldown")
             return False
@@ -327,6 +448,157 @@ class Bridge:
         say(f"   -> {info['speaker']:<3} {c.word!r:<20} {c.style:<10} {size:>3}px   ({', '.join(x for x in why if x)})")
         return True
 
+    # ---------------- overlays: survey QR code / card text (buttons on the listener page, /survey, /card) ------
+    def set_overlay(self, mode: str | None) -> None:
+        """Show `mode` ("survey", "card") instead of the words, or None = words again. Switching from one overlay to
+        the other hides the first one: there is never more than one."""
+        old = self.screens.overlay
+        if mode not in OVERLAYS:
+            mode = None
+        if mode == old:
+            return
+        self.screens.set_overlay(mode)
+        if old:
+            self.log(event="command", cmd=old, show=False)
+        if mode:
+            self.log(event="command", cmd=mode, show=True)
+            say(f"[cmd] {OVERLAYS[mode]} SHOWN on the screens (words paused)")
+        else:
+            say(f"[cmd] {OVERLAYS[old]} hidden" + (" - words are shown again" if not self.session.started else ""))
+
+    def toggle_overlay(self, mode: str, show="toggle") -> None:
+        on = self.screens.overlay == mode
+        want = (not on) if show in (None, "toggle") else bool(show)
+        self.set_overlay(mode if want else (None if on else self.screens.overlay))
+
+    def on_command(self, msg: dict) -> None:
+        """Commands from the control panel (the listener page)."""
+        cmd = msg.get("cmd")
+        if cmd == "overlay":
+            mode = msg.get("mode")
+            if msg.get("toggle") and mode == self.screens.overlay:
+                mode = None
+            self.set_overlay(mode)
+        elif cmd in OVERLAYS:                                   # {"cmd": "survey", "show": true/false/"toggle"}
+            self.toggle_overlay(cmd, msg.get("show", "toggle"))
+        elif msg.get("cmd") == "clear":
+            self.screens.send({"cmd": "clear"})
+            self.log(event="command", cmd="clear", source="panel")
+            say("[cmd] screens cleared")
+        elif cmd == "session":
+            self.session_command(msg)
+
+    # ---------------- study session: conditions C0 / C1 / C2 + timer (session bar on the listener page) ----------
+    def send_session(self) -> None:
+        self.screens.send_control(self.session.state())
+
+    def session_command(self, msg: dict) -> None:
+        """{"cmd": "session", "action": ...} from the panel:
+             set_order  {"order": ["C2", "C0", "C1"], "how": "manual"|"shuffle"}   only before the first Play
+             set_id     {"session_id": "P07"}
+             play       start the next condition (or continue a paused one)
+             pause      stop the timer of the running condition (no words while paused)
+             reset      back to "not started" (the order is kept)"""
+        ses, action = self.session, msg.get("action")
+        if action == "set_order":
+            order = msg.get("order")
+            if ses.started:
+                say("[session] the order cannot be changed after the first Play (Reset first)")
+            elif not isinstance(order, list) or sorted(order) != sorted(CONDITIONS):
+                say(f"[session] invalid order {order!r}")
+            elif order != ses.order:
+                ses.order = list(order)
+                how = msg.get("how") if msg.get("how") in ("manual", "shuffle") else "manual"
+                self.log(event="session_order", order=ses.order, how=how, session_id=ses.session_id)
+                say(f"[session] order ({how}): {' -> '.join(ses.order)}")
+        elif action == "set_id":
+            sid = str(msg.get("session_id") or "").strip()[:40]
+            if sid != ses.session_id:
+                ses.session_id = sid
+                self.log(event="session_id", session_id=sid)
+                say(f"[session] session / pair ID: {sid or '(none)'}")
+        elif action == "play":
+            self.session_play()
+        elif action == "pause":
+            self.session_pause()
+        elif action == "reset":
+            self.session_reset()
+        self.send_session()                 # always: the panel shows what the bridge really has
+
+    def session_play(self) -> None:
+        ses = self.session
+        if ses.phase == "paused":
+            ses.phase = "running"
+            ses.ends_at = time.monotonic() + ses.left
+            ses.timer = asyncio.get_running_loop().call_later(ses.left, self.session_time_up)
+            self.log(event="condition_resume", index=ses.index + 1, remaining=round(ses.left, 1))
+            say(f"[session] {ses.condition} continues ({ses.left:.0f} s left)")
+            return
+        if ses.phase not in ("setup", "break"):
+            return                          # running: a double click does nothing; finished: Reset first
+        self.set_overlay(None)              # away with the QR code / card (logged before the condition starts) ...
+        self.screens.send({"cmd": "clear"})  # ... and with the words of the condition before
+        ses.index += 1
+        ses.phase = "running"
+        ses.ends_at = time.monotonic() + ses.duration
+        ses.timer = asyncio.get_running_loop().call_later(ses.duration, self.session_time_up)
+        cond = ses.condition
+        self.log(event="condition_start", condition=cond, name=CONDITIONS[cond], index=ses.index + 1,
+                 of=len(ses.order), order=ses.order, session_id=ses.session_id, duration_s=ses.duration)
+        say(f"[session] condition {ses.index + 1}/{len(ses.order)}: {cond} {CONDITIONS[cond]}"
+            f" - {ses.duration / 60:g} min" + ("  (NOT IMPLEMENTED YET: empty screens)" if cond in NOT_IMPLEMENTED else ""))
+
+    def session_pause(self) -> None:
+        ses = self.session
+        if ses.phase != "running":
+            return
+        ses.left = ses.remaining()
+        if ses.timer:
+            ses.timer.cancel()
+        ses.phase = "paused"
+        self.log(event="condition_pause", index=ses.index + 1, remaining=round(ses.left, 1))
+        say(f"[session] {ses.condition} PAUSED ({ses.left:.0f} s left) - no words until Play")
+
+    def session_time_up(self) -> None:
+        ses = self.session
+        if ses.phase != "running":
+            return
+        cond = ses.condition
+        self.log(event="condition_end", condition=cond, index=ses.index + 1, reason="time_up")
+        ses.timer = None
+        ses.phase = "finished" if ses.next_condition is None else "break"
+        self.screens.send({"cmd": "clear"})
+        self.set_overlay("survey")
+        nxt = ses.next_condition
+        say(f"[session] {cond} is over - survey QR code shown."
+            + (f" Next: {nxt} {CONDITIONS[nxt]} (card, then Play)" if nxt else " That was the last condition."))
+        if ses.phase == "finished":
+            self.log(event="session_end", session_id=ses.session_id, order=ses.order)
+        self.send_session()
+
+    def session_reset(self) -> None:
+        ses = self.session
+        if not ses.started:
+            return
+        if ses.timer:
+            ses.timer.cancel()
+            ses.timer = None
+        if ses.phase in ("running", "paused"):
+            self.log(event="condition_end", condition=ses.condition, index=ses.index + 1, reason="reset",
+                     remaining=round(ses.remaining(), 1))
+        self.log(event="session_reset", session_id=ses.session_id, order=ses.order, started=ses.index + 1)
+        ses.phase, ses.index = "setup", -1
+        say("[session] reset - not started; the order can be changed again")
+
+    def session_status(self) -> str:
+        ses = self.session
+        r = ses.remaining()
+        where = {"setup": "not started", "finished": "finished",
+                 "break": f"break after {ses.index + 1}/{len(ses.order)}, next {ses.next_condition}",
+                 "running": f"{ses.condition} running ({ses.index + 1}/{len(ses.order)}), {int(r) // 60}:{int(r) % 60:02d} left",
+                 "paused": f"{ses.condition} PAUSED ({ses.index + 1}/{len(ses.order)}), {int(r) // 60}:{int(r) % 60:02d} left"}
+        return f"[session] {ses.session_id or '(no ID)'}  order {' -> '.join(ses.order)}  -  {where[ses.phase]}"
+
     # ---------------- console ----------------
     def on_line(self, line: str) -> None:
         line = line.strip()
@@ -347,10 +619,18 @@ class Bridge:
                 self.screens.send({"cmd": "lifetime", "seconds": float(rest[0])})
                 self.log(event="command", cmd="lifetime", seconds=float(rest[0]))
                 say(f"[cmd] bubbles disappear after {rest[0]} s (0 = never)")
+            elif cmd in OVERLAYS:
+                arg = (rest[0].lower() if rest else "toggle")
+                self.toggle_overlay(cmd, {"on": True, "off": False}.get(arg, "toggle"))
+            elif cmd == "play":
+                self.session_command({"action": "play"})
+            elif cmd == "status":
+                say(self.session_status())
             elif cmd in ("quit", "exit", "q"):
                 self.quit.set()
             else:
-                say("commands: /clear  /pause  /resume  /lifetime <seconds>  /quit")
+                say("commands: /clear  /pause  /resume  /lifetime <seconds>  /survey [on|off]  /card [on|off]"
+                    "  /play  /status  /quit")
         elif self.args.type:
             m = re.match(r"^\s*([A-Za-z]\w{0,9})\s*:\s*(.+)$", line)
             speaker, text = (m.group(1).upper(), m.group(2)) if m else ("A", line)
@@ -358,7 +638,7 @@ class Bridge:
             say(f"{speaker}: {text}")
             self.on_event({"type": "final", "speaker": speaker, "utterance": f"typed-{self.typed}", "text": text})
         else:
-            say("(commands: /clear  /pause  /resume  /lifetime <seconds>  /quit)")
+            say("(commands: /clear  /pause  /resume  /lifetime <seconds>  /survey  /card  /play  /status  /quit)")
 
     async def listen(self) -> None:
         warned = False
@@ -446,7 +726,8 @@ async def run(args) -> None:
             f"   mode: {args.mode}")
     if logfile:
         say(f" Log: {logfile.name}")
-    say(" Commands: /clear  /pause  /resume  /lifetime <s>  /quit")
+    say(f" Conditions: {args.condition_minutes:g} min each - order + Play in the session bar of the listener page")
+    say(" Commands: /clear  /pause  /resume  /lifetime <s>  /survey  /card  /play  /status  /quit")
     if args.type:
         say(" Test mode: type sentences like   a: you are so stupid")
     say("=" * 70)
@@ -462,6 +743,9 @@ async def run(args) -> None:
             say(f"[claude] {claude.summary()}")
             bridge.log(event="claude_usage", requests=claude.requests, failures=claude.failures,
                        input_tokens=claude.tokens_in, output_tokens=claude.tokens_out, cost_usd_estimate=claude.cost())
+        if bridge.session.phase in ("running", "paused"):
+            bridge.log(event="condition_end", condition=bridge.session.condition, index=bridge.session.index + 1,
+                       reason="bridge_stopped", remaining=round(bridge.session.remaining(), 1))
         bridge.log(event="stop")
         if logfile:
             logfile.close()
@@ -488,6 +772,8 @@ def main() -> None:
     ap.add_argument("--min-word-conf", type=float, default=0.5,
                     help="don't show a word the recogniser was unsure about (0..1)")
     ap.add_argument("--no-log", action="store_true", help="don't write logs/session-*.jsonl")
+    ap.add_argument("--condition-minutes", type=float, default=5.0,
+                    help="length of each study condition (C0 / C1 / C2); e.g. 0.2 to test")
     cl = ap.add_argument_group("Claude (--analyzer claude)")
     cl.add_argument("--analyzer", choices=["lexicon", "claude"], default="lexicon",
                     help="who chooses the words: the lexicons (offline, default) or Claude (online)")

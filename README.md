@@ -62,10 +62,12 @@ later starts of the same setup go straight to step 4.
 
 4. Two display windows and the live transcript page open. **Drag "Word Bubbles – A" to the monitor behind person A
    and "Word Bubbles – B" behind person B, press F11 in each.** Each screen shows only the words of its person.
-   Keep the console and `http://localhost:8766` (live transcript) on the experimenter's screen.
-   **Once per TV:** press **D** in its window and set the yellow **no-word zone** (default: bottom centre, where the
-   head covers the screen) and the **size of all bubbles** (default × 0.75). Each screen remembers its own setting;
-   press D again to hide the panel. Details: `display/README.md` → "Debug panel".
+   Keep the console and the experimenter page `http://localhost:8766` (live transcript) on the experimenter's screen.
+   **Once per TV** (windows in full screen, F11): press **D** in its window, click **Measure this screen** and measure
+   the yellow bar with a tape measure — then words are the **same size in cm on both TVs**, and the bigger TV uses
+   only an area as big as the smaller one. Then set the yellow **no-word zone** (default: bottom centre, where the
+   head covers the screen) and the **size of all bubbles** (default × 0.75, applies to both screens). Press D again
+   to hide the panel. Details: `display/README.md` → "Real size" and "Debug panel".
 
 Stop everything with **Ctrl+C**.
 
@@ -78,7 +80,51 @@ Stop everything with **Ctrl+C**.
 | `python start.py --test` | without microphones, type sentences |
 | `python start.py --no-browser` | don't open browser windows |
 
-While running, type into the console: `/clear` (empty the screens), `/pause`, `/resume`, `/lifetime 10`.
+While running, type into the console: `/clear` (empty the screens), `/pause`, `/resume`, `/lifetime 10`, `/survey`, `/card`, `/play`, `/status`.
+
+**Study conditions and timer (session bar under the header of the experimenter page):**
+
+| Condition | Screens |
+|---|---|
+| **C0** No words | empty — words are still recognised and logged (`"shown": false, "reason": "condition_C0"`) |
+| **C1** Authentic keywords | the words the person really said (as before) |
+| **C2** Random keywords | **not implemented yet** — for now empty like C0 (`"reason": "condition_C2"`) |
+
+1. Before the session: type the **session / pair ID** (e.g. `P07`) and set the **order** with ◀ ▶ or **Shuffle**.
+   The order can only be changed before the first Play (or after **Reset session**).
+2. **▶ Play** clears the screens, hides the QR code / card and starts the next condition; the big timer counts
+   down 5 minutes (`"bridge_args": ["--condition-minutes", "5"]` in `config.json` to change it).
+3. When the time is up the screens are cleared and the **survey QR code appears automatically**; the timer turns red.
+4. By hand: **Show card text**, then **▶ Play** for the next condition. After the last one: "Session finished".
+
+**Pause** stops the timer (no words while paused), **Play** continues. **Reset session** (asks first) goes back to
+"not started". The state is kept in the bridge: reloading the page does not lose the timer. Between the conditions
+(and after the last one) no words are shown even if the QR code / card is hidden.
+
+Log (`bridge/logs/session-*.jsonl`): `session_order`, `session_id`, `condition_start` (condition, position, order,
+ID, duration), `condition_pause` / `condition_resume`, `condition_end` (`"reason": "time_up"` / `"reset"` /
+`"bridge_stopped"`), `session_end`, `session_reset`. After the first Play **every record has `"condition"`**
+(`"C0"`/`"C1"`/`"C2"`, `null` = between the conditions).
+
+**Survey after each condition:** on the experimenter page (top right) click **Show survey QR** — both screens hide
+the words and show the QR code in the top-left corner (away from the head) with "Scan for survey". Click again
+("QR code is shown – back to words") to return. While the QR code is shown no new words appear (they are logged with
+`"reason": "survey"`); the bridge log records every switch (`"cmd": "survey"`), i.e. when each survey started.
+**Clear screens** next to it empties both screens, e.g. before the next condition.
+
+**Card question:** **Show card text** shows "Please read the next question from the card" in the top-left corner
+of both screens instead of the words; click again to return. Words are paused meanwhile, like with the QR code
+(logged with `"reason": "card"`), so reading the card aloud does not produce bubbles. The text is the file
+`display/card-text.txt` (line breaks are kept) — edit it any time, it is read fresh every time it is shown.
+
+**Only one at a time:** the card text and the QR code never show together. Clicking one while the other is shown
+switches directly (the log records both: `"cmd": "card", "show": false` and `"cmd": "survey", "show": true`).
+
+**The QR picture is the file `display/survey-qr.png`.** The one in the project is only a placeholder (it says
+"PLACEHOLDER" when scanned). When you have the real survey link, make a QR code of it (any QR generator, or Chrome/
+Edge: right-click on the survey page → "Create QR code for this page" → download) and save it over
+`display/survey-qr.png` (`.svg`, `.jpg`, `.webp` work too, same name). No restart needed: it is loaded fresh
+every time it is shown. Test it once with a phone from the participant's chair.
 
 ---
 

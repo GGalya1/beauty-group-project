@@ -101,7 +101,7 @@ Inside `listener.py`:
 | `Levels` | Keeps the loudness of every microphone for the last 3 minutes; used to detect crosstalk and the same mic used twice |
 | `Vad` | Decides for every 100 ms whether the person is speaking (louder than the room noise); ends utterances after a pause |
 | `Hub` | Distributes events: WebSocket, monitoring page, stdout, transcript file |
-| `MONITOR_HTML` | The live transcript page (http://localhost:8766) |
+| `MONITOR_HTML` | The live transcript page (http://localhost:8766). Its buttons **Clear screens** and **Show survey QR** do not go through the listener: the page connects to the bridge (`?bridge=ws://localhost:8765`, default port 8765) at `/control` |
 
 The WebSocket server and the web page use only the Python standard library; no separate server is needed.
 

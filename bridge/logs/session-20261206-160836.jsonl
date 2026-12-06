@@ -1,0 +1,10 @@
+{"time": "2026-12-06T16:08:36.578", "event": "start", "mode": "final", "listener": "ws://localhost:8766", "analyzer": "claude", "claude_model": "claude-haiku-5-5", "claude_prompt": "D:\\Файлы\\Поездка Германия (Артурик)\\Dokuments\\Studium\\WiSe 26-27\\Hands On HCI\\word-bubbles\\word-bubbles\\beauty-group-project\\bridge\\claude_prompt.md", "claude_prompt_version": "e127ca8c776c", "custom_words": "D:\\Файлы\\Поездка Германия (Артурик)\\Dokuments\\Studium\\WiSe 26-27\\Hands On HCI\\word-bubbles\\word-bubbles\\beauty-group-project\\bridge\\custom_words.json", "vader_words": 7506, "nrc_words": 14154, "settings": {"min_strength": 1.0, "max_words": 3, "cooldown": 5.0, "size_scale": 1.0, "lookahead": 2, "min_word_conf": 0.5, "context": 6, "claude_timeout": 5.0}}
+{"time": "2026-12-06T16:08:45.411", "event": "session_order", "order": ["C1", "C0", "C2"], "how": "manual", "session_id": ""}
+{"time": "2026-12-06T16:08:46.651", "event": "session_order", "order": ["C1", "C2", "C0"], "how": "manual", "session_id": ""}
+{"time": "2026-12-06T16:08:47.726", "event": "session_order", "order": ["C1", "C0", "C2"], "how": "shuffle", "session_id": ""}
+{"time": "2026-12-06T16:08:48.386", "event": "session_order", "order": ["C2", "C0", "C1"], "how": "shuffle", "session_id": ""}
+{"time": "2026-12-06T16:08:48.818", "event": "session_order", "order": ["C2", "C1", "C0"], "how": "shuffle", "session_id": ""}
+{"time": "2026-12-06T16:08:49.626", "event": "session_order", "order": ["C2", "C0", "C1"], "how": "shuffle", "session_id": ""}
+{"time": "2026-12-06T16:08:59.450", "event": "command", "cmd": "survey", "show": true}
+{"time": "2026-12-06T16:09:29.590", "event": "claude_usage", "requests": 1, "failures": 0, "input_tokens": 2464, "output_tokens": 139, "cost_usd_estimate": 0.0003159}
+{"time": "2026-12-06T16:09:29.590", "event": "stop"}

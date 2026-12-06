@@ -1,32 +1,54 @@
 {
-  "mics": {
-    "A": {
-      "name": "Microphone (Realtek(R) Audio)",
-      "hostapi": "MME"
-    },
-    "B": {
-      "name": "Headset (WH-CH720N)",
-      "hostapi": "MME"
-    }
-  },
-  "calibration": {
-    "type": "calibration",
-    "offsets": {
-      "A": 0.0,
-      "B": 4.7
-    },
-    "crosstalk_margin": 6.0,
-    "headroom_db": 13.5,
-    "quality": "good",
-    "levels": {
-      "A": {
-        "A": -19.7,
-        "B": -37.9
+  "setup": "legacy",
+  "setups": {
+    "legacy": {
+      "mics": {
+        "A": {
+          "name": "Microphone (Realtek(R) Audio)",
+          "hostapi": "MME"
+        },
+        "B": {
+          "name": "Headset (WH-CH720N)",
+          "hostapi": "MME"
+        }
       },
-      "B": {
-        "A": -42.3,
-        "B": -33.5
+      "calibration": {
+        "type": "calibration",
+        "offsets": {
+          "A": 0.0,
+          "B": 4.7
+        },
+        "crosstalk_margin": 6.0,
+        "headroom_db": 13.5,
+        "quality": "good",
+        "levels": {
+          "A": {
+            "A": -19.7,
+            "B": -37.9
+          },
+          "B": {
+            "A": -42.3,
+            "B": -33.5
+          }
+        }
       }
+    },
+    "dji": {
+      "mics": {
+        "A": {
+          "name": "Microphone (Realtek(R) Audio)",
+          "hostapi": "MME",
+          "nth": 0,
+          "channel": 0
+        },
+        "B": {
+          "name": "Microphone (Realtek(R) Audio)",
+          "hostapi": "MME",
+          "nth": 0,
+          "channel": 1
+        }
+      },
+      "calibration": null
     }
   },
   "screens": 2,

@@ -468,6 +468,7 @@ def main() -> None:
 
     dport, lport = cfg["display_port"], cfg["listener_port"]
     display_url = f"http://localhost:{dport}/?ws=ws://localhost:{dport}"
+    panel_url = f"http://localhost:{lport}/?bridge=ws://localhost:{dport}"   # listener page + controls of the screens
     bridge_cmd = [PY, str(BRIDGE), "--port", str(dport), "--listener", f"ws://localhost:{lport}"] + cfg["bridge_args"]
     procs = []
     try:
@@ -485,14 +486,14 @@ def main() -> None:
         if not args.test and not wait_for_port(lport, procs, 180):
             raise SystemExit("The listener did not start - see the messages above.")
         if not args.no_browser:
-            open_windows(display_url, cfg["screens"], None if args.test else f"http://localhost:{lport}")
+            open_windows(display_url, cfg["screens"], None if args.test else panel_url)
         say("\n" + "=" * 70)
         say(" Running. Screens:")
         for url in screen_urls(display_url, cfg["screens"]):
             who = url.rsplit("speaker=", 1)[1] if "speaker=" in url else "everybody"
             say(f"   behind {who}: {url}")
         if not args.test:
-            say(f" Live transcript for the experimenter: http://localhost:{lport}")
+            say(f" Experimenter page (live transcript, survey QR button): {panel_url}")
         say(" Drag window 'Word Bubbles – A' to the monitor behind person A, '– B' behind B; press F11 in each.")
         say(" Type /clear, /pause, /resume here.  Ctrl+C stops everything.")
         say("=" * 70 + "\n")
