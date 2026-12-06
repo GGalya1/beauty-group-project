@@ -1,0 +1,55 @@
+{
+  "_help": [
+    "Word pool for condition C2 (random keywords). Edit freely, then restart the bridge.",
+    "In C2 the bridge takes every word it would show in C1 and shows a word from this pool instead:",
+    "usually from the SAME style as the real word, with a small probability (--c2-other-style, default 0.1)",
+    "from another style. Size and timing stay those of the real word, so C1 and C2 have the same pace.",
+    "A pool word is never shown if somebody has said it (or a form of it: idiots/idiot) in this run,",
+    "and a word is used again only after all other words of its style were shown.",
+    "Lower case; short phrases are fine. Styles: AGGRESSIVE NEGATIVE SAD NEUTRAL FRIENDLY POSITIVE."
+  ],
+
+  "words": {
+    "AGGRESSIVE": [
+      "stupid", "idiot", "dumb", "moron", "loser", "pathetic", "liar", "jerk", "fool", "clown",
+      "coward", "useless", "worthless", "ridiculous", "disgusting", "ignorant", "arrogant", "selfish",
+      "rude", "hate", "nonsense", "bullshit", "damn", "crap", "shut up", "get lost", "go away",
+      "piss off", "screw you", "stop talking", "leave me alone", "how dare you", "shameful", "nasty",
+      "hypocrite", "lazy", "incompetent", "outrageous", "furious", "insulting"
+    ],
+    "NEGATIVE": [
+      "boring", "annoying", "weird", "wrong", "bad", "terrible", "awful", "horrible", "problem", "worse",
+      "worst", "difficult", "mistake", "mess", "stress", "stressful", "unfair", "waste", "broken",
+      "tired", "confused", "complicated", "doubt", "fail", "chaos", "noisy", "ugly", "gross", "strange",
+      "whatever", "not again", "i disagree", "don't like", "i don't care", "that's wrong", "pointless",
+      "exhausting", "frustrating", "uncomfortable", "unpleasant"
+    ],
+    "SAD": [
+      "sorry", "sad", "lonely", "alone", "miss", "cry", "unfortunately", "hurt", "pain", "regret",
+      "disappointed", "empty", "tears", "grief", "sick", "lost", "goodbye", "gloomy", "heartbroken",
+      "homesick", "upset", "unhappy", "miserable", "worried", "afraid", "scared", "nervous", "hopeless",
+      "i'm sorry", "miss you", "too bad", "sadly", "depressing", "sorrow", "farewell", "abandoned",
+      "helpless", "anxious", "nostalgic", "melancholy"
+    ],
+    "NEUTRAL": [
+      "honestly", "seriously", "actually", "basically", "probably", "maybe", "apparently", "obviously",
+      "literally", "technically", "anyway", "somehow", "perhaps", "normally", "usually", "generally",
+      "definitely", "certainly", "possibly", "clearly", "frankly", "simply", "typically", "mostly",
+      "roughly", "suddenly", "eventually", "officially", "theoretically", "personally"
+    ],
+    "FRIENDLY": [
+      "thank you", "thanks", "no problem", "no worries", "you're right", "good idea", "i agree",
+      "of course", "don't worry", "i like", "nice", "well done", "good job", "exactly", "fair enough",
+      "welcome", "kind", "sweet", "friend", "together", "cheers", "glad", "pleasure", "lovely", "helpful",
+      "agree", "respect", "trust", "polite", "gentle", "support", "smile", "warm", "honest", "fair",
+      "patient", "generous", "thoughtful", "good point", "makes sense"
+    ],
+    "POSITIVE": [
+      "great", "amazing", "wonderful", "awesome", "love", "happy", "beautiful", "fun", "excellent",
+      "perfect", "cool", "brilliant", "fantastic", "incredible", "delicious", "exciting", "enjoy",
+      "best", "favorite", "gorgeous", "magic", "success", "win", "proud", "celebrate", "adventure",
+      "paradise", "sunshine", "love it", "can't wait", "so cool", "joy", "delighted", "thrilled",
+      "inspiring", "fabulous", "stunning", "superb", "lucky", "excited"
+    ]
+  }
+}

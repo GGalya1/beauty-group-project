@@ -1,5 +1,7 @@
 # Where the study data is
 
+How to read the logs field by field: **[LOGS.md](LOGS.md)**.
+
 Every run of `python start.py` writes three things. Each is named after the time it started (`YYYYMMDD-HHMMSS`):
 
 | What | Where | Contents |
@@ -35,12 +37,18 @@ Write down on the protocol sheet which participant sat in seat A and which in se
    "recordings": "listener/recordings/20261206-160934"}
   ```
 
-**Restart `start.py` for every pair** (Ctrl+C, then start again). That gives one transcript and one session log per
-pair. Otherwise two pairs end up in the same files.
+**Press New session for every pair** (session bar, after the last condition). That closes the files of this
+pair; the next pair gets a new session log, a new transcript and a new audio folder, without restarting the
+program. The old session log ends with `session_closed`, which names the next log file. Restarting `start.py` works
+too.
 
 If a condition is started twice (e.g. after **Reset session**), the second recording is `P07-1-C2-A-take2.wav`.
 The first is never overwritten. The session log says which take is valid: `condition_end` has
 `"reason": "time_up"` for a complete condition and `"reset"` for an aborted one.
+
+**Bubble lifetime:** bubbles disappear after 30 s by default. The experimenter can change it in the session bar
+between the conditions, not while one runs. The value is the same on both screens and is logged with every
+`condition_start` (`lifetime_s`).
 
 ## What is in the files
 
@@ -72,6 +80,8 @@ Check a session for technical problems with `python listener/report.py listener/
 - `condition_pause` / `condition_resume`: the timer was paused and continued.
 - `command`: the survey QR code and the card text were shown or hidden.
 - `utterance`, `word`: what was said and which words were shown or held back (`shown`, `reason`).
+  In C2, `word` / `style` is what the person said, and `shown_word` / `shown_style` is the random word that
+  was on the screen instead (`other_style: true` = it was taken from another style on purpose).
 - After the first Play, every record has `condition`: `"C0"`, `"C1"`, `"C2"`, or `null` between the conditions.
 
 ## Matching times
@@ -103,8 +113,10 @@ for r in log:
 
 ## After every session
 
-1. Stop with **Ctrl+C** in the `start.py` window, not by closing the window. (If the window is closed anyway, the
-   WAV files are still fine; only the `.json` may be up to 10 s short.)
+1. Press **New session** for the next pair. At the end of the day, stop with **Ctrl+C** in the `start.py` window,
+   not by closing the window. (If the window is closed anyway, the WAV files are still fine; only the `.json` may be
+   up to 10 s short.) Copy the files of a pair only after its New session, or after stopping, so that they are
+   complete.
 2. Check that there are 6 WAV files, and listen to a few seconds of an A and a B file: is each person on their own
    track?
 3. Copy the audio folder, the transcript and the session log to the university storage, in one folder per pair ID.

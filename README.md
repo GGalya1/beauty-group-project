@@ -80,7 +80,8 @@ Stop everything with **Ctrl+C**.
 | `python start.py --test` | without microphones, type sentences |
 | `python start.py --no-browser` | don't open browser windows |
 
-While running, type into the console: `/clear` (empty the screens), `/pause`, `/resume`, `/lifetime 10`, `/survey`, `/card`, `/play`, `/status`.
+While running, type into the console: `/clear` (empty the screens), `/pause`, `/resume`, `/lifetime 10` (only between
+conditions), `/survey`, `/card`, `/play`, `/status`.
 
 **Study conditions and timer (session bar under the header of the experimenter page):**
 
@@ -88,7 +89,7 @@ While running, type into the console: `/clear` (empty the screens), `/pause`, `/
 |---|---|
 | **C0** No words | empty — words are still recognised and logged (`"shown": false, "reason": "condition_C0"`) |
 | **C1** Authentic keywords | the words the person really said (as before) |
-| **C2** Random keywords | **not implemented yet** — for now empty like C0 (`"reason": "condition_C2"`) |
+| **C2** Random keywords | a random word instead of each word C1 would show — same moment, same size, same style; with 10 % probability from another style (so a swear word can appear although nobody swore). Never a word somebody said in this run. Pool: `bridge/random_words.json` |
 
 1. Before the session: type the **session / pair ID** (e.g. `P07`) and set the **order** with ◀ ▶ or **Shuffle**.
    The order can only be changed before the first Play (or after **Reset session**).
@@ -102,7 +103,15 @@ the time closes it; a pause is left out. The session bar shows **● REC P07-1-C
 **⚠ AUDIO NOT RECORDING** if a condition runs without recording (listener not running / `"record": false`).
 
 **Pause** stops the timer (no words while paused), **Play** continues. **Reset session** (asks first) goes back to
-"not started". The state is kept in the bridge: reloading the page does not lose the timer. Between the conditions
+"not started". **New session** (after the last condition; asks first) is for the next pair: new log, new transcript,
+new audio folder, fresh state, no restart needed.
+
+**Bubbles disappear after** (default 30 s, `0` = they stay until pushed out): the same on both screens; can only be
+changed between the conditions and applies from the next Play. A screen that is reloaded gets the value again.
+
+Every condition starts fresh: words said before it (in the condition before, or during the survey) neither make its
+bubbles bigger ("said again") nor hold them back (5 s cooldown), so the order of the conditions does not change the
+bubbles. The state is kept in the bridge: reloading the page does not lose the timer. Between the conditions
 (and after the last one) no words are shown even if the QR code / card is hidden.
 
 Log (`bridge/logs/session-*.jsonl`): `session_order`, `session_id`, `condition_start` (condition, position, order,
@@ -197,7 +206,8 @@ so both people share one clock. If the receiver drops out, both channels reconne
 | Audio: one WAV per condition and person, only from Play until the time is up (pauses left out) | `listener/recordings/<session>/P07-1-C2-A.wav`, `...-B.wav` |
 
 **For the team: [DATA.md](DATA.md)** explains which files belong to one conversation, how the times fit together,
-and what to do with the audio after each session.
+and what to do with the audio after each session. **[LOGS.md](LOGS.md)** explains every event and field in the
+session log and the transcript.
 
 Transcripts, logs and recordings stay on the laptop. In Claude mode the text of each sentence is also sent to
 Anthropic's API. Mention all of this in the participants' consent form.

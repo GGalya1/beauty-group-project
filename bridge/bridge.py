@@ -21,7 +21,8 @@ then Play starts the next condition for --condition-minutes (default 5). When th
 appears; the card and the next Play are done by hand.
     C0  No words             nothing on the screens (words are still recognised and logged)
     C1  Authentic keywords   the words the person really said (as before)
-    C2  Random keywords      NOT IMPLEMENTED YET - for now the screens stay empty like C0
+    C2  Random keywords      each word that C1 would show is replaced by a word from random_words.json:
+                             same style (or, rarely, another one), never a word somebody said
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -40,7 +42,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from analyzer import Analyzer, Candidate, download_nrc, find_nrc, tokenize
+from analyzer import STYLES, Analyzer, Candidate, download_nrc, find_nrc, tokenize, variants
 from claude_analyzer import DEFAULT_MODEL, KEY_FILE, ClaudeAnalyzer, ClaudeError, load_key, missing_key_message
 
 HERE = Path(__file__).resolve().parent
@@ -147,8 +149,75 @@ OVERLAYS = {"survey": "survey QR code", "card": "'read the next question from th
 
 # --- Study conditions ------------------------------------------------------------------------
 CONDITIONS = {"C0": "No words", "C1": "Authentic keywords", "C2": "Random keywords"}
-SHOWS_SAID_WORDS = {"C0": False, "C1": True, "C2": False}   # C2: random words are not implemented yet -> empty
-NOT_IMPLEMENTED = ["C2"]
+SHOWS = {"C0": None, "C1": "said", "C2": "random"}          # what the screens show in each condition
+NOT_IMPLEMENTED: list[str] = []
+RANDOM_WORDS = HERE / "random_words.json"
+
+
+class RandomWords:
+    """Condition C2: replaces each word that would be shown by a word from random_words.json.
+
+    Same style as the real word, or - with probability `other` - a random other style. A pool word is never used if
+    anybody said it (or a form of it) in this run, and every style is a shuffled deck: a word comes again only after
+    all others of its style were shown. Size and timing stay those of the real word."""
+
+    def __init__(self, path: Path, other: float, seed: int):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.pool: dict[str, list[str]] = {}
+        for style, words in data.get("words", {}).items():
+            style = style.upper()
+            if style not in STYLES:
+                raise ValueError(f"{path}: unknown style {style!r}; use one of {', '.join(STYLES)}")
+            clean = list(dict.fromkeys(" ".join(tokenize(w)) for w in words if tokenize(w)))
+            if clean:
+                self.pool[style] = clean
+        if not self.pool:
+            raise ValueError(f"{path}: no words")
+        self.path, self.other, self.seed = path, other, seed
+        self.rng = random.Random(seed)
+        self.decks: dict[str, list[str]] = {}
+        self.recent: dict[str, collections.deque] = {s: collections.deque(maxlen=max(1, len(w) // 3))
+                                                     for s, w in self.pool.items()}
+        self.said: set[str] = set()                    # every token heard in this run, with its base forms
+
+    def heard(self, toks: list[str]) -> None:
+        for t in toks:
+            self.said.add(t)
+            self.said.update(variants(t))
+
+    def _was_said(self, phrase: str) -> bool:
+        return any(t in self.said or any(v in self.said for v in variants(t))
+                   for t in phrase.split() if len(t) > 2 and t not in ("you", "not", "don't", "the", "and"))
+
+    def _draw(self, style: str) -> str | None:
+        """Next word of the style's deck that nobody said; None if there is none left."""
+        for _refill in range(2):
+            deck = self.decks.setdefault(style, [])
+            while deck:
+                word = deck.pop()
+                if not self._was_said(word):
+                    self.recent[style].append(word)
+                    return word
+            deck[:] = self.pool.get(style, [])
+            self.rng.shuffle(deck)
+            recent = self.recent.get(style, ())
+            deck.sort(key=lambda w: w not in recent)    # words shown last time come last (pop() takes the end)
+        return None
+
+    def pick(self, style: str) -> tuple[str, str, bool] | None:
+        """-> (word, its style, other_style?) or None."""
+        others = [s for s in self.pool if s != style]
+        switch = style not in self.pool or (others and self.rng.random() < self.other)
+        order = ([self.rng.choice(others)] if switch and others else []) + ([style] if style in self.pool else [])
+        order += self.rng.sample(others, len(others))           # fallback: any style that still has words
+        for st in dict.fromkeys(order):
+            word = self._draw(st)
+            if word:
+                return word, st, st != style
+        return None
+
+    def summary(self) -> str:
+        return ", ".join(f"{s} {len(w)}" for s, w in self.pool.items())
 
 
 class Session:
@@ -212,6 +281,7 @@ class Screens:
         self.overlay: str | None = None                     # None = words, "survey" = QR code, "card" = card text
         self.on_command = None                              # set by Bridge: callable(dict)
         self.control_state = None                           # set by Bridge: callable() -> dict (session + timer)
+        self.display_state = None                           # set by Bridge: callable() -> list of dicts for a screen
 
     def state(self) -> dict:
         return {"cmd": "overlay", "mode": self.overlay}
@@ -265,6 +335,9 @@ class Screens:
         self._send_to({writer}, self.state())          # a (re)connecting screen shows the QR code if it is on
         if control and self.control_state:
             self._send_to({writer}, self.control_state())   # a reloaded panel shows the running condition + timer
+        if not control and self.display_state:
+            for obj in self.display_state():               # a reloaded screen gets the bubble lifetime again
+                self._send_to({writer}, obj)
         say(f"[screens] {what} connected ({len(group)} open)")
         try:
             while True:
@@ -313,11 +386,46 @@ class Bridge:
         self.typed = 0
         self.quit = asyncio.Event()
         self.session = Session(args.condition_minutes * 60)
+        self.random_words = self.new_random_words()
+        self.lifetime = max(0.0, args.lifetime)  # seconds a bubble stays on the screens (0 = until pushed out)
+        self.screen_info: dict[str, dict] = {}   # latest settings reported by each screen (A, B)
         self.listener_session: str | None = None
         self.record_cmds: list[dict] = []      # record commands of the running condition (sent again if the
                                                # listener restarts in the middle of it)
+        self.to_listener: asyncio.Queue | None = None   # commands to the listener, sent one after the other
         screens.on_command = self.on_command
-        screens.control_state = self.session.state
+        screens.control_state = self.panel_state
+        screens.display_state = lambda: [{"cmd": "lifetime", "seconds": self.lifetime, "from": "bridge"}]
+
+    def new_random_words(self) -> RandomWords:
+        seed = self.args.c2_seed if self.args.c2_seed is not None else random.randrange(10**6)
+        return RandomWords(Path(self.args.random_words), self.args.c2_other_style, seed)
+
+    def panel_state(self) -> dict:
+        return {**self.session.state(), "lifetime_s": self.lifetime, "log": self.logfile.name if self.logfile else None}
+
+    # ---------------- log file (one per session = per pair; New session starts the next one) ----------------
+    @staticmethod
+    def open_logfile():
+        (HERE / "logs").mkdir(exist_ok=True)
+        path, k = HERE / "logs" / f"session-{dt.datetime.now():%Y%m%d-%H%M%S}.jsonl", 1
+        while path.exists():                        # two New session clicks within one second
+            k += 1
+            path = path.with_name(f"session-{dt.datetime.now():%Y%m%d-%H%M%S}-{k}.jsonl")
+        return open(path, "a", encoding="utf-8")
+
+    def log_start(self) -> None:
+        args, analyzer, claude = self.args, self.analyzer, self.claude
+        self.log(event="start", mode=args.mode, listener=None if args.type else args.listener,
+                 analyzer=args.analyzer, claude_model=args.claude_model if claude else None,
+                 claude_prompt=str(claude.prompt_file) if claude else None,
+                 claude_prompt_version=claude.prompt_id if claude else None,
+                 custom_words=str(analyzer.custom_path), vader_words=len(analyzer.vader), nrc_words=len(analyzer.nrc),
+                 settings={k: getattr(args, k) for k in ("min_strength", "max_words", "cooldown", "size_scale",
+                                                          "lookahead", "min_word_conf", "context", "claude_timeout",
+                                                          "condition_minutes", "c2_other_style")},
+                 lifetime_s=self.lifetime, random_words=str(self.random_words.path), c2_seed=self.random_words.seed,
+                 screens=self.screen_info or None)
 
     def log(self, **rec) -> None:
         if self.logfile:
@@ -352,6 +460,7 @@ class Bridge:
                 say(f"[listener] audio recorded to {ev['recordings']}/")
         elif kind == "partial" and self.args.mode == "live":
             toks = tokenize(" ".join(ev.get("words", [])[:ev.get("stable", 0)]))
+            self.random_words.heard(toks)
             self.process(ev, toks, None, complete=False)
         elif kind == "final":
             toks, confs = [], []
@@ -361,6 +470,7 @@ class Bridge:
                     confs.append(w.get("conf", 1.0))
             if not toks:
                 toks, confs = tokenize(ev.get("text", "")), None
+            self.random_words.heard(toks)               # C2 never shows a word somebody said
             self.log(event="utterance", speaker=ev.get("speaker"), utterance=ev.get("utterance"),
                      text=ev.get("text"), confidence=ev.get("confidence"))
             if self.claude is not None and toks:
@@ -449,7 +559,7 @@ class Bridge:
             if ses.phase in why:
                 self.log(event="word", **info, repeats=repeats, shown=False, reason=why[ses.phase])
                 return False
-            if not SHOWS_SAID_WORDS[ses.condition]:
+            if SHOWS[ses.condition] is None:
                 self.log(event="word", **info, repeats=repeats, shown=False, reason=f"condition_{ses.condition}")
                 return False
         if self.screens.overlay:         # QR code / card text on the screens: no words until it is hidden again
@@ -467,9 +577,22 @@ class Bridge:
         px *= 1 + REPEAT_STEP * min(repeats, REPEAT_MAX)
         size = int(round(max(MIN_PX, min(MAX_PX, px * self.args.size_scale))))
 
+        word, style, extra = c.word, c.style, {}
+        if ses.started and SHOWS[ses.condition] == "random":     # C2: another word, same size and moment
+            picked = self.random_words.pick(c.style)
+            if picked is None:
+                self.log(event="word", **info, repeats=repeats, shown=False, reason="c2_no_unsaid_word_left")
+                return False
+            word, style, other = picked
+            extra = {"shown_word": word, "shown_style": style, "other_style": other}
+
         self.last_shown[c.key] = now
-        self.screens.send({"word": c.word, "style": c.style, "size": size, "speaker": info["speaker"]})
-        self.log(event="word", **info, repeats=repeats, size=size, shown=True)
+        self.screens.send({"word": word, "style": style, "size": size, "speaker": info["speaker"]})
+        self.log(event="word", **info, repeats=repeats, size=size, shown=True, **extra)
+        if extra:
+            say(f"   -> {info['speaker']:<3} {word!r:<20} {style:<10} {size:>3}px   (C2 random"
+                f"{', other style' if extra['other_style'] else ''}; said: {c.word!r} {c.style})")
+            return True
 
         why = [f"claude: {c.explanation}" if c.source == "claude" else "",
                f"vader {c.valence:+.1f}" if c.valence is not None else "",
@@ -519,6 +642,37 @@ class Bridge:
             say("[cmd] screens cleared")
         elif cmd == "session":
             self.session_command(msg)
+        elif cmd == "screen_info":
+            self.on_screen_info(msg)
+
+    # ---------------- settings of the screens (size factor, real size, no-word zone, ...) -----------------------
+    def on_screen_info(self, msg: dict) -> None:
+        """A screen reports its settings when it connects and whenever they change (debug panel, window size)."""
+        name, info = str(msg.get("screen") or "?")[:10], msg.get("settings")
+        if not isinstance(info, dict) or self.screen_info.get(name) == info:
+            return
+        first = name not in self.screen_info
+        self.screen_info[name] = info
+        self.log(event="screen", screen=name, settings=info)
+        if not first and self.session.phase in ("running", "paused"):
+            say(f"[screens] NOTE: screen {name} changed its settings during condition {self.session.condition}"
+                " (see the log)")
+
+    # ---------------- bubble lifetime (session bar; the same on all screens, changed only between conditions) ---
+    def set_lifetime(self, seconds, source: str) -> None:
+        try:
+            sec = max(0.0, min(600.0, float(seconds)))
+        except (TypeError, ValueError):
+            return
+        if self.session.phase in ("running", "paused"):
+            say("[lifetime] cannot be changed while a condition runs - it applies from the next Play")
+            return
+        if sec == self.lifetime:
+            return
+        self.lifetime = sec
+        self.screens.send({"cmd": "lifetime", "seconds": sec, "from": "bridge"})
+        self.log(event="lifetime", seconds=sec, source=source)
+        say(f"[lifetime] bubbles disappear after {sec:g} s" if sec else "[lifetime] bubbles stay until pushed out")
 
     # ---------------- audio recording per condition (the listener records, the bridge says when) ----------------
     def send_record(self, cmd: dict, again: bool = False) -> None:
@@ -526,20 +680,32 @@ class Bridge:
             return                                     # test mode: no listener, nothing is recorded
         if not again:
             self.record_cmds = [] if cmd["action"] == "stop" else self.record_cmds + [cmd]
-        msg = {"cmd": "record", **cmd}
+        self.send_listener({"cmd": "record", **cmd})
 
-        async def go():
+    def send_listener(self, msg: dict) -> None:
+        """Commands to the listener go through ONE queue, so they arrive in the order they were given
+        (separate connections could overtake each other: a 'pause' before its 'start')."""
+        if self.args.type:
+            return
+        if self.to_listener is None:
+            self.to_listener = asyncio.Queue()
+            asyncio.get_running_loop().create_task(self._listener_sender())
+        self.to_listener.put_nowait(msg)
+
+    async def _listener_sender(self) -> None:
+        while True:
+            msg = await self.to_listener.get()
+            what = msg.get("action") or msg.get("cmd")
             try:
                 await ws_send(self.args.listener, msg)
             except (OSError, ConnectionError, asyncio.TimeoutError, EOFError) as e:
-                say(f"[record] WARNING: could not tell the listener to {cmd['action']} the recording"
-                    f" ({type(e).__name__}) - is it running?")
-                self.log(event="record_error", action=cmd["action"], error=f"{type(e).__name__}: {e}")
-        asyncio.get_running_loop().create_task(go())
+                say(f"[listener] WARNING: could not send '{what}' to the listener ({type(e).__name__}) - is it running?")
+                self.log(event="record_error" if msg.get("cmd") == "record" else "listener_error",
+                         action=what, error=f"{type(e).__name__}: {e}")
 
     # ---------------- study session: conditions C0 / C1 / C2 + timer (session bar on the listener page) ----------
     def send_session(self) -> None:
-        self.screens.send_control(self.session.state())
+        self.screens.send_control(self.panel_state())
 
     def session_command(self, msg: dict) -> None:
         """{"cmd": "session", "action": ...} from the panel:
@@ -572,6 +738,10 @@ class Bridge:
             self.session_pause()
         elif action == "reset":
             self.session_reset()
+        elif action == "set_lifetime":
+            self.set_lifetime(msg.get("seconds"), "panel")
+        elif action == "new_session":
+            self.new_session()
         self.send_session()                 # always: the panel shows what the bridge really has
 
     def session_play(self) -> None:
@@ -588,6 +758,10 @@ class Bridge:
             return                          # running: a double click does nothing; finished: Reset first
         self.set_overlay(None)              # away with the QR code / card (logged before the condition starts) ...
         self.screens.send({"cmd": "clear"})  # ... and with the words of the condition before
+        # Every condition starts fresh: words said before it (earlier condition, survey break) must not make the
+        # bubbles of this one bigger (repeats) or hold them back (cooldown) - otherwise the ORDER would matter.
+        self.mentions.clear()
+        self.last_shown.clear()
         ses.index += 1
         ses.phase = "running"
         ses.ends_at = time.monotonic() + ses.duration
@@ -599,9 +773,12 @@ class Bridge:
                                    "order": ses.order}})
         self.log(event="condition_start", condition=cond, name=CONDITIONS[cond], index=ses.index + 1,
                  of=len(ses.order), order=ses.order, session_id=ses.session_id, duration_s=ses.duration,
-                 recording=rec_name)
+                 recording=rec_name, lifetime_s=self.lifetime, screens=self.screen_info or None,
+                 **({"c2_seed": self.random_words.seed, "c2_other_style": self.args.c2_other_style}
+                    if SHOWS[cond] == "random" else {}))
         say(f"[session] condition {ses.index + 1}/{len(ses.order)}: {cond} {CONDITIONS[cond]}"
-            f" - {ses.duration / 60:g} min" + ("  (NOT IMPLEMENTED YET: empty screens)" if cond in NOT_IMPLEMENTED else ""))
+            f" - {ses.duration / 60:g} min"
+            + (f"  (random words, {self.args.c2_other_style:.0%} from another style)" if SHOWS[cond] == "random" else ""))
 
     def session_pause(self) -> None:
         ses = self.session
@@ -648,6 +825,36 @@ class Bridge:
         ses.phase, ses.index = "setup", -1
         say("[session] reset - not started; the order can be changed again")
 
+    def new_session(self) -> None:
+        """Next pair without restarting: new log file, new transcript + audio folder in the listener, fresh state.
+        Not while a condition runs (Reset first)."""
+        ses = self.session
+        if ses.phase in ("running", "paused"):
+            say("[session] New session is not possible while a condition runs - wait for its end or Reset")
+            return
+        old = self.logfile
+        if old:
+            new = self.open_logfile()
+            self.log(event="session_closed", session_id=ses.session_id, next_log=Path(new.name).name)
+            old.close()
+            self.logfile = new
+        order = ses.order
+        self.session = Session(self.args.condition_minutes * 60)
+        self.session.order = order                       # keep the order; the experimenter sets the next one
+        self.mentions.clear()
+        self.last_shown.clear()
+        self.utts.clear()
+        self.history.clear()                             # Claude: no context from the previous pair
+        self.random_words = self.new_random_words()       # C2: "said" starts empty again, new seed
+        self.record_cmds = []
+        self.set_overlay(None)
+        self.screens.send({"cmd": "clear"})
+        self.log_start()
+        self.send_listener({"cmd": "new_session"})       # listener: new transcript + new audio folder
+        say("=" * 70)
+        say(f"[session] NEW SESSION" + (f" - log: {self.logfile.name}" if self.logfile else ""))
+        say("=" * 70)
+
     def session_status(self) -> str:
         ses = self.session
         r = ses.remaining()
@@ -674,9 +881,8 @@ class Bridge:
                 self.log(event="command", cmd=cmd)
                 say("[cmd] paused: words are logged but not shown" if self.paused else "[cmd] resumed")
             elif cmd == "lifetime" and rest:
-                self.screens.send({"cmd": "lifetime", "seconds": float(rest[0])})
-                self.log(event="command", cmd="lifetime", seconds=float(rest[0]))
-                say(f"[cmd] bubbles disappear after {rest[0]} s (0 = never)")
+                self.set_lifetime(rest[0], "console")
+                self.send_session()
             elif cmd in OVERLAYS:
                 arg = (rest[0].lower() if rest else "toggle")
                 self.toggle_overlay(cmd, {"on": True, "off": False}.get(arg, "toggle"))
@@ -754,19 +960,9 @@ async def run(args) -> None:
     screens = Screens(Path(args.page))
     server = await asyncio.start_server(screens.handle, args.host, args.port)
 
-    logfile = None
-    if not args.no_log:
-        (HERE / "logs").mkdir(exist_ok=True)
-        logfile = open(HERE / "logs" / f"session-{dt.datetime.now():%Y%m%d-%H%M%S}.jsonl", "a", encoding="utf-8")
+    logfile = None if args.no_log else Bridge.open_logfile()
     bridge = Bridge(args, analyzer, screens, logfile, claude)
-    bridge.log(event="start", mode=args.mode, listener=None if args.type else args.listener,
-               analyzer=args.analyzer, claude_model=args.claude_model if claude else None,
-               claude_prompt=str(claude.prompt_file) if claude else None,
-               claude_prompt_version=claude.prompt_id if claude else None,
-               custom_words=str(analyzer.custom_path), vader_words=len(analyzer.vader), nrc_words=len(analyzer.nrc),
-               settings={k: getattr(args, k) for k in ("min_strength", "max_words", "cooldown", "size_scale",
-                                                        "lookahead", "min_word_conf", "context",
-                                                        "claude_timeout")})
+    bridge.log_start()
 
     loop = asyncio.get_running_loop()
     threading.Thread(target=stdin_worker, daemon=True,
@@ -784,7 +980,10 @@ async def run(args) -> None:
             f"   mode: {args.mode}")
     if logfile:
         say(f" Log: {logfile.name}")
+    say(f" Bubbles disappear after {bridge.lifetime:g} s (session bar of the listener page)" if bridge.lifetime
+        else " Bubbles stay until pushed out (session bar of the listener page)")
     say(f" Conditions: {args.condition_minutes:g} min each - order + Play in the session bar of the listener page")
+    say(f" C2 random words: {bridge.random_words.summary()}  ({args.c2_other_style:.0%} from another style)")
     say(" Commands: /clear  /pause  /resume  /lifetime <s>  /survey  /card  /play  /status  /quit")
     if args.type:
         say(" Test mode: type sentences like   a: you are so stupid")
@@ -805,8 +1004,8 @@ async def run(args) -> None:
             bridge.log(event="condition_end", condition=bridge.session.condition, index=bridge.session.index + 1,
                        reason="bridge_stopped", remaining=round(bridge.session.remaining(), 1))
         bridge.log(event="stop")
-        if logfile:
-            logfile.close()
+        if bridge.logfile:
+            bridge.logfile.close()
 
 
 def main() -> None:
@@ -830,6 +1029,13 @@ def main() -> None:
     ap.add_argument("--min-word-conf", type=float, default=0.5,
                     help="don't show a word the recogniser was unsure about (0..1)")
     ap.add_argument("--no-log", action="store_true", help="don't write logs/session-*.jsonl")
+    ap.add_argument("--lifetime", type=float, default=30.0,
+                    help="seconds a bubble stays on the screens (0 = until pushed out); can be changed between"
+                         " the conditions in the session bar")
+    ap.add_argument("--random-words", default=str(RANDOM_WORDS), help="word pool for condition C2")
+    ap.add_argument("--c2-other-style", type=float, default=0.1,
+                    help="C2: probability that the random word comes from ANOTHER style than the real word (0..1)")
+    ap.add_argument("--c2-seed", type=int, help="C2: random seed (default: new each run; it is logged)")
     ap.add_argument("--condition-minutes", type=float, default=5.0,
                     help="length of each study condition (C0 / C1 / C2); e.g. 0.2 to test")
     cl = ap.add_argument_group("Claude (--analyzer claude)")

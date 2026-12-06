@@ -317,6 +317,10 @@ class Recorder:
     def stop(self) -> None:
         self.q.put(("stop",))
 
+    def set_folder(self, folder: Path) -> None:
+        """New session: next files go into another folder (closes the current file first)."""
+        self.q.put(("folder", folder))
+
     def finish(self, timeout: float = 5.0) -> None:
         """Program end: write what is left and close the file."""
         self.q.put(("quit",))
@@ -359,6 +363,10 @@ class Recorder:
                 armed = self.always or name is not None
             elif kind == "stop":
                 finalize()
+                armed, name, info = self.always, None, {}
+            elif kind == "folder":
+                finalize()
+                self.folder = item[1]
                 armed, name, info = self.always, None, {}
             elif kind == "quit":
                 finalize()
@@ -1088,6 +1096,44 @@ class Hub:
         self.warned: set = set()
         self.warnings: list[dict] = []
 
+    def session_event(self) -> dict:
+        args = self.args
+        return {"type": "session", "session": self.session, "started": self.started,
+                "model": None if args.meter else (args.model or args.model_name),
+                "settings": {k: getattr(args, k) for k in ("min_confidence", "crosstalk_margin", "drop_crosstalk",
+                                                            "max_utterance", "end_silence", "vad_margin",
+                                                            "partial_every", "offsets")}}
+
+    def new_session(self) -> None:
+        """{"cmd": "new_session"} from the bridge (button New session): the next pair gets its own transcript and
+        its own audio folder, without restarting. A recording that still runs is stopped first."""
+        if self.record["state"] in ("recording", "paused"):
+            for r in self.recorders:
+                r.stop()
+        old = self.transcript
+        base = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        session, k = base, 1
+        while session == self.session or (self.transcript and self.transcript.with_name(f"{session}.jsonl").exists()):
+            k += 1                                      # two clicks within one second
+            session = f"{base}-{k}"
+        if self.file:
+            self.publish({"type": "session_closed", "next_session": session, "time": round(time.time(), 3)})
+            self.file.close()
+            self.transcript = old.with_name(f"{session}.jsonl")
+            self.file = open(self.transcript, "a", encoding="utf-8")
+        self.session, self.seq = session, 0
+        self.started = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        if self.record_dir:
+            self.record_dir = self.record_dir.with_name(session)
+            for r in self.recorders:
+                r.set_folder(self.record_dir)
+        self.record = {"state": "recording" if self.record_mode == "always" else "idle" if self.record_dir else "off",
+                       "name": None}
+        self.publish(self.session_event())
+        say("=" * 66 + f"\n NEW SESSION {session}\n Transcript:     {self.transcript}"
+            + (f"\n Recordings:     {self.record_dir}" if self.record_dir else "") + "\n" + "=" * 66)
+        self.broadcast(self.hello())                    # bridge + panel: new files, new session ID
+
     def hello(self) -> dict:
         return {"type": "hello", "schema": SCHEMA_VERSION, "session": self.session, "started": self.started,
                 "model": self.args.model or self.args.model_name, "channels": list(self.channels.values()),
@@ -1152,6 +1198,9 @@ class Hub:
         """{"cmd": "record", "action": "start", "name": "P07-1-C2", "info": {...}} / "pause" / "resume" / "stop".
         Sent by the bridge when a condition starts, is paused / continued, and ends. Answered to ALL clients with
         {"type": "record", "state": "recording" | "paused" | "idle" | "off", "name": ...} (the panel shows it)."""
+        if msg.get("cmd") == "new_session":
+            self.new_session()
+            return
         if msg.get("cmd") != "record":
             return
         action = msg.get("action")
@@ -1357,14 +1406,17 @@ MONITOR_HTML = r"""<!doctype html>
   .chip.current { border-color:var(--ok); background:#173a35; }
   .chip.current.paused { border-color:var(--warn); background:#3a3317; }
   .chip.next { border-style:dashed; border-color:var(--dim); }
-  #timerbox { flex:1; min-width:0; display:flex; align-items:center; gap:14px; padding:2px 14px; border-radius:10px;
-              transition:background .3s; }
+  #timerbox { flex:1 1 420px; min-width:420px; display:flex; align-items:center; gap:14px; padding:2px 14px;
+              border-radius:10px; transition:background .3s; }
   #timer { font:700 46px/1 ui-monospace,"SF Mono",Consolas,monospace; font-variant-numeric:tabular-nums; min-width:150px; }
   #timer.low { color:var(--warn); } #timer.zero { color:var(--bad); } #timer.paused { color:var(--warn); animation:blink 1s steps(2) infinite; }
   @keyframes blink { 50% { opacity:.35; } }
-  #phase { font-size:14px; min-width:0; } #phase small { display:block; color:var(--dim); font-size:12px; }
+  #phase { font-size:14px; flex:1; min-width:200px; } #phase small { display:block; color:var(--dim); font-size:12px; }
   #timerbox.alert { background:#3a1d17; }
   #sbtns { flex:none; margin-left:auto; display:flex; gap:8px; }
+  #life input { width:64px; }
+  #life small { display:block; color:var(--faint); font-size:11px; }
+  #snew { border-style:dashed !important; }
   #rec { font:600 13px system-ui,sans-serif; padding:6px 10px; border-radius:6px; border:1px solid var(--line);
          color:var(--faint); white-space:nowrap; }
   #rec.on { color:#fff; background:#b3261e; border-color:#b3261e; }
@@ -1386,12 +1438,16 @@ MONITOR_HTML = r"""<!doctype html>
   <div><span class="lbl">Order of the conditions</span>
     <div id="orderbox"><div id="order"></div>
       <button id="shuffle" title="Random order of C0 / C1 / C2 (only before the first Play)">Shuffle</button></div></div>
+  <label id="life" title="How long a bubble stays on the screens. The same on both screens; can only be changed between the conditions, it applies from the next Play">
+    <span class="lbl">Bubbles disappear after</span><input id="lifesec" type="number" min="0" max="600" step="1"> s
+    <small>0 = stay until pushed out</small></label>
   <div id="timerbox"><div id="timer">5:00</div><div id="phase">bridge not running</div></div>
   <div id="rec" title="Audio recording (done by the listener, one WAV per condition and person)">audio: –</div>
   <div id="sbtns">
     <button id="play" title="Start the next condition (or continue a paused one)">▶ Play</button>
     <button id="spause" title="Stop the timer of the running condition; no words are shown while paused">Pause</button>
     <button id="sreset" title="Back to 'not started' (the order is kept)">Reset session</button>
+    <button id="snew" title="Next pair: new log file, new transcript, new audio folder - without restarting">New session</button>
   </div>
 </div>
 <div id="cols"><div class="empty">Waiting for the listener…</div></div>
@@ -1399,6 +1455,7 @@ MONITOR_HTML = r"""<!doctype html>
 (() => {
   const cols = {}, utts = {}, warned = new Set();
   let recState = null, renderRec = () => {};     // audio recording, reported by the listener (see below)
+  let shownSession = null;                        // listener session whose transcript the columns show
   const $ = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
 
@@ -1459,7 +1516,12 @@ MONITOR_HTML = r"""<!doctype html>
     ws.onmessage = m => {
       const ev = JSON.parse(m.data);
       if (ev.type === 'record') { recState = ev; renderRec(); }
-      if (ev.type === 'hello') { recState = ev.record || null; renderRec(); }
+      if (ev.type === 'hello') {
+        recState = ev.record || null; renderRec();
+        if (shownSession && ev.session !== shownSession)          // New session: start with empty columns
+          for (const c of Object.values(cols)) c.log.replaceChildren();
+        shownSession = ev.session;
+      }
       if (ev.type === 'hello') {
         document.getElementById('sess').textContent = 'session ' + ev.session;
         document.getElementById('model').textContent = ev.model || '';
@@ -1526,6 +1588,7 @@ MONITOR_HTML = r"""<!doctype html>
   const phaseEl = document.getElementById('phase'), sidEl = document.getElementById('sid');
   const playBtn = document.getElementById('play'), pauseBtn = document.getElementById('spause');
   const resetBtn = document.getElementById('sreset'), shuffleBtn = document.getElementById('shuffle');
+  const newBtn = document.getElementById('snew'), lifeEl = document.getElementById('lifesec');
   let ses = null, endsAt = 0;                       // endsAt: performance.now() at which the running condition ends
   let phaseSince = 0;                               // performance.now() when the phase last changed
   const recEl = document.getElementById('rec');
@@ -1584,12 +1647,16 @@ MONITOR_HTML = r"""<!doctype html>
                                                    $('small', '', 'no words while paused – Play continues'));
     else if (s.phase === 'break') phaseEl.append(`Condition ${pos} over – survey QR is shown`,
                                                   $('small', '', `Then "Show card text", then Play → ${nameOf(s.next)}`));
-    else phaseEl.append('Session finished', $('small', '', 'survey QR is shown · Reset for a new session'));
+    else phaseEl.append('Session finished', $('small', '', 'survey QR is shown · New session for the next pair'));
     playBtn.disabled = !(setup || s.phase === 'break' || s.phase === 'paused');
     playBtn.textContent = s.phase === 'paused' ? '▶ Continue' : s.phase === 'running' ? 'running…'
                         : s.phase === 'finished' ? 'finished' : `▶ Play ${s.next} (${s.index + 2}/${n})`;
     pauseBtn.disabled = s.phase !== 'running';
     resetBtn.disabled = setup;
+    const inCondition = s.phase === 'running' || s.phase === 'paused';
+    newBtn.disabled = inCondition;
+    lifeEl.disabled = inCondition;
+    if (document.activeElement !== lifeEl) lifeEl.value = s.lifetime_s ?? '';
     if (s.phase === 'break' || s.phase === 'finished') {
       if (before === 'running') timerBox.classList.add('alert');      // time is up: catch the experimenter's eye
     } else timerBox.classList.remove('alert');
@@ -1619,6 +1686,16 @@ MONITOR_HTML = r"""<!doctype html>
     sendSession('set_order', { order: o, how: 'shuffle' });
   };
   sidEl.onchange = () => sendSession('set_id', { session_id: sidEl.value });
+  lifeEl.onchange = () => {
+    const v = Number(lifeEl.value);
+    if (Number.isFinite(v) && v >= 0) sendSession('set_lifetime', { seconds: v });
+    else lifeEl.value = ses ? ses.lifetime_s : '';
+  };
+  lifeEl.onkeydown = e => { if (e.key === 'Enter') lifeEl.blur(); };
+  newBtn.onclick = () => {
+    if (confirm('Start a NEW SESSION for the next pair?\n\nThe log, the transcript and the audio of this pair are ' +
+                'closed; the next pair gets new files. Type the new pair ID afterwards.')) sendSession('new_session');
+  };
   sidEl.onkeydown = e => { if (e.key === 'Enter') sidEl.blur(); };
   playBtn.onclick = () => sendSession('play');
   pauseBtn.onclick = () => sendSession('pause');
@@ -1876,11 +1953,7 @@ async def run(args) -> None:
             + ("  (only while a condition runs)" if args.record == "conditions" else ""))
     say(" Meter mode: speak into each mic - '*' marks the loudest channel." if args.meter else " Ctrl+C to stop")
     say("=" * 66)
-    hub.publish({"type": "session", "session": session, "started": hub.started,
-                 "model": None if args.meter else (args.model or args.model_name),
-                 "settings": {k: getattr(args, k) for k in ("min_confidence", "crosstalk_margin", "drop_crosstalk",
-                                                             "max_utterance", "end_silence", "vad_margin",
-                                                             "partial_every", "offsets")}})
+    hub.publish(hub.session_event())
     for ch in channels:
         ch.start()
 

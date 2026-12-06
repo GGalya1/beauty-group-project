@@ -1,3 +1,5 @@
 bridge/claude_api_key.txt
 # participants' voices: never commit (store them on the university storage, see DATA.md)
 listener/recordings/
+# NRC Emotion Lexicon: its terms do not allow sharing it. Everybody downloads it: python bridge/bridge.py --download-nrc
+bridge/lexicons/

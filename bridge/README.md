@@ -201,7 +201,7 @@ i am not happy with this
 |---|---|
 | `/clear` | Remove all bubbles (e.g. between two pairs of participants) |
 | `/pause`, `/resume` | Stop / continue showing words (words are still logged) |
-| `/lifetime 10` | Bubbles disappear after 10 s; `/lifetime 0` = never |
+| `/lifetime 10` | Bubbles disappear after 10 s; `/lifetime 0` = never. Only between the conditions (same as the session bar) |
 | `/survey`, `/survey on`, `/survey off` | Show / hide the survey QR code on all screens (same as the button on the listener page). While shown, words are logged with `"reason": "survey"` but not shown |
 | `/card`, `/card on`, `/card off` | The same for "Please read the next question from the card" (`"reason": "card"`). Only one of QR code / card text at a time: showing one hides the other |
 | `/play` | Start the next study condition / continue a paused one (same as ▶ Play on the listener page) |
@@ -216,6 +216,10 @@ i am not happy with this
 | `--type` | off | Test mode without listener |
 | `--mode live\|final` | live | When words appear |
 | `--condition-minutes N` | 5 | Length of each study condition (C0 / C1 / C2); e.g. 0.2 to test |
+| `--lifetime S` | 30 | Seconds a bubble stays on the screens (0 = until pushed out); changeable between the conditions in the session bar |
+| `--random-words FILE` | random_words.json | C2: the word pool, a list of words per style (edit freely) |
+| `--c2-other-style P` | 0.1 | C2: probability that the random word is from ANOTHER style than the real one |
+| `--c2-seed N` | new each run | C2: random seed; it is logged (`start`, `condition_start`), so a run can be repeated |
 | `--min-strength` | 1.0 | Ignore lexicon words weaker than this (VADER scale 0–4) |
 | `--max-words` | 3 | Max. bubbles per sentence |
 | `--cooldown` | 5 | Seconds before the same word may appear again |
@@ -270,14 +274,24 @@ console commands, test mode, start and stop through `start.py`.
 - The overlay state is sent to every screen that connects, so a reloaded window shows it too.
 - Study session (session bar on the listener page): the panel sends `{"cmd":"session","action":...}` with
   `set_order` (`"order":["C2","C0","C1"]`, `"how":"manual"|"shuffle"`; only before the first Play), `set_id`
-  (`"session_id":"P07"`), `play`, `pause`, `reset`. After every command (and to a panel that connects) the bridge
+  (`"session_id":"P07"`), `play`, `pause`, `reset`, `set_lifetime` (`"seconds":30`; refused while a condition
+  runs), `new_session` (new log file, fresh state; tells the listener `{"cmd":"new_session"}`). After every command (and to a panel that connects) the bridge
   sends `{"cmd":"session","phase":"setup"|"running"|"paused"|"break"|"finished","order":[...],"index":0,
   "condition":"C2","next":"C0","remaining":287.4,"duration":300,"session_id":"P07",...}`; the panel counts the
   timer down itself. The timer runs in the bridge (`Session` class, `Bridge.session_*`): at the end it logs
   `condition_end`, clears the screens and shows the survey QR code. It also tells the listener to record:
   `{"cmd":"record","action":"start","name":"P07-1-C2","info":{...}}` at Play, `pause` / `resume`, `stop` at the end
-  (a short WebSocket connection to `--listener`; if the listener restarts during a condition, the bridge sends them
-  again). `Bridge.show()` lets words through only while
+  (one short WebSocket connection per command, sent strictly one after the other through a queue; if the listener
+  restarts during a condition, the bridge sends them again). `Bridge.show()` lets words through only while
   a C1 condition is running (before the first Play: always, as before).
+- Screens: the bridge sends `{"cmd":"lifetime","seconds":30,"from":"bridge"}` to every screen that connects.
+  Each screen reports its settings `{"cmd":"screen_info","screen":"A","settings":{...}}` when it connects and when
+  they change; the bridge logs them (`screen`) and adds the latest ones to `start` and `condition_start`.
+- **C2 (random keywords)** — `RandomWords` in `bridge.py`: every word that `show()` would put on the screen in C1 is
+  replaced by a word from `random_words.json` of the same style (with `--c2-other-style` probability: another style).
+  Timing, size, cooldown and the per-sentence limit come from the real word, so C1 and C2 have the same pace.
+  A pool word is skipped if anybody said it (or a form of it: idiots/idiot) in this run; every style is a shuffled
+  deck, and the words shown last come last in the next round. The `word` record in the log keeps the real word
+  (`word`, `style`) and adds `shown_word`, `shown_style`, `other_style`.
 - Files in the display folder are served at the top level: `http://localhost:8765/survey-qr.png`,
   `/card-text.txt` (png, jpg, jpeg, svg, webp, gif, txt; no subfolders).

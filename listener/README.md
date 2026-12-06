@@ -381,7 +381,7 @@ All models: https://alphacephei.com/vosk/models
 | `--json` | off | Events to stdout (human-readable text goes to stderr) |
 | `--show-partials` | off | Also print unfinished utterances to the console |
 | `--log-partials` | off | Also save `partial` events in the transcript |
-| `--record [always\|conditions]` | off | Record audio to WAV. `always` (= plain `--record`): from start to stop, `A.wav`. `conditions`: only while the bridge says so (`{"cmd":"record","action":"start","name":"P07-1-C2"}` / `pause` / `resume` / `stop` sent to the listener's WebSocket); one file per condition, `P07-1-C2-A.wav`. The listener answers every client with `{"type":"record","state":"recording"\|"paused"\|"idle"\|"off","name":...}` |
+| `--record [always\|conditions]` | off | Record audio to WAV. `always` (= plain `--record`): from start to stop, `A.wav`. `conditions`: only while the bridge says so (`{"cmd":"record","action":"start","name":"P07-1-C2"}` / `pause` / `resume` / `stop` sent to the listener's WebSocket); one file per condition, `P07-1-C2-A.wav`. `{"cmd":"new_session"}` (button New session): a new transcript file and a new audio folder for the next pair The listener answers every client with `{"type":"record","state":"recording"\|"paused"\|"idle"\|"off","name":...}` |
 | `--no-save` | off | Don't write a transcript |
 
 ---

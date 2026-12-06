@@ -435,8 +435,12 @@
       shared.scale = saved.scale;          // from the version where the factor was per screen
     }
   }
-  const saveSettings = () => writeJSON(STORE_KEY, settings);
-  const saveShared = () => writeJSON(SHARED_KEY, shared);
+  // The bridge logs every screen's settings (controlled variables of the study): sent when connected and
+  // whenever something changes, at most every 0.6 s. sendReport is set further down, where the WebSocket is.
+  let reportTimer = 0, sendReport = () => {};
+  const scheduleReport = () => { clearTimeout(reportTimer); reportTimer = setTimeout(() => sendReport(), 600); };
+  const saveSettings = () => { writeJSON(STORE_KEY, settings); scheduleReport(); };
+  const saveShared = () => { writeJSON(SHARED_KEY, shared); scheduleReport(); };
 
   // Every measured screen, this one included: [{name, pxPerCm, widthCm, heightCm}]
   function measuredScreens() {
@@ -729,6 +733,7 @@
     layout();
     areaChanged();
     syncPanel();
+    scheduleReport();
   }
 
   // The other screen's window saved something (its measurement, the size factor ...): follow it at once
@@ -751,6 +756,7 @@
   function setLifetime(seconds) {
     const sec = Number(seconds);
     CONFIG.lifetimeMs = sec > 0 ? sec * 1000 : 0;
+    scheduleReport();
   }
 
   /* ------------------------------ Rendering ------------------------------ */
@@ -812,6 +818,7 @@
   const zoneEl = document.getElementById('zone');
   const zoneInfo = document.getElementById('zone-info');
   let syncPanel = () => {};                     // set by the debug panel
+  let syncFade = () => {};                      // set by the debug panel
   let layoutQueued = false;
 
   function zoneChanged(relayout) {
@@ -956,6 +963,14 @@
     };
     fadeChk.addEventListener('change', applyFade);
     fadeSec.addEventListener('input', applyFade);
+    // With the bridge, the lifetime is set on the experimenter page (the same on all screens, logged):
+    // the controls here only show it.
+    syncFade = sec => {
+      fadeChk.checked = sec > 0;
+      if (sec > 0) fadeSec.value = sec;
+      fadeChk.disabled = fadeSec.disabled = true;
+      fadeChk.parentElement.title = 'Set on the experimenter page (session bar)';
+    };
 
     resetBtn.addEventListener('click', clear);
 
@@ -1121,9 +1136,10 @@
     if (m.cmd === 'overlay') setOverlay(m.mode);
     else if (m.cmd === 'survey') setOverlay(m.show ? 'survey' : null);
     else if (m.cmd === 'clear') clear();
-    else if (m.cmd === 'lifetime') setLifetime(m.seconds);
+    else if (m.cmd === 'lifetime') { setLifetime(m.seconds); if (m.from === 'bridge') syncFade(Number(m.seconds)); }
+    else if (m.cmd) return;                                         // a command this page does not know
     else if (onlySpeaker && m.speaker && String(m.speaker).toUpperCase() !== onlySpeaker) return;   // the other person's word
-    else addWord(m.word, m.style, m.size);
+    else if (m.word != null && String(m.word).trim()) addWord(m.word, m.style, m.size);
   };
   if (wsUrl) {
     const connect = () => {
@@ -1135,7 +1151,21 @@
           (Array.isArray(data) ? data : [data]).forEach(handle);
         } catch (e) { console.warn('Bad message:', ev.data); }
       };
-      ws.onclose = () => setTimeout(connect, 2000);
+      ws.onopen = () => { sendReport = report; scheduleReport(); };   // after the bridge's lifetime has arrived
+      ws.onclose = () => { sendReport = () => {}; setTimeout(connect, 2000); };
+      const report = () => {
+        if (ws.readyState !== 1) return;
+        const r3 = v => Math.round(v * 1000) / 1000;
+        const z = settings.zone, cpu = cmPerUnit();
+        ws.send(JSON.stringify({ cmd: 'screen_info', screen: onlySpeaker || 'ALL', settings: {
+          window_px: [W, H], device_pixel_ratio: devicePixelRatio,
+          px_per_cm: settings.pxPerCm && r3(settings.pxPerCm), window_cm: [settings.widthCm, settings.heightCm],
+          measured_screens: measuredScreens().length, phys: r3(PHYS),
+          size_factor: shared.scale, cm_per_size_unit: cpu && r3(cpu),
+          same_area: shared.sameArea, drawing_area_px: [AX0, AY0, AX1, AY1].map(Math.round),
+          no_word_zone: { on: z.on, x: r3(z.x), y: r3(z.y), w: r3(z.w), h: r3(z.h) },
+          lifetime_s: CONFIG.lifetimeMs / 1000 } }));
+      };
     };
     connect();
   }
