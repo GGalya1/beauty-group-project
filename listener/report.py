@@ -117,7 +117,8 @@ def report(path: Path) -> None:
     if twins >= 3 or any(w.get("code") == "same_microphone" for w in warnings):
         problems.insert(0, f"Both channels recorded the SAME microphone ({twins} utterances appear twice with "
                            f"identical loudness). Devices: {', '.join(f'{k}={v}' for k, v in devices.items())}. "
-                           f"'Microsoft Sound Mapper' is only another name for the default mic.")
+                           f"'Microsoft Sound Mapper' is only another name for the default mic. Both channels of one "
+                           f"wireless receiver (:L / :R)? Then it was not in Stereo mode (DJI: 'S').")
     if not session.get("settings", {}).get("offsets") and len(speakers) == 2:
         problems.append("No calibration offsets were used (python start.py --calibrate).")
 

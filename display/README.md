@@ -18,7 +18,11 @@ Words are sent to it by another program (module 3) over WebSocket, or can be add
 - **Animate each style differently:** aggressive words shake when they appear, positive and friendly words bounce.
 - **Receive words over WebSocket** from an external program and reconnect on its own if the connection drops.
 - **Demo mode:** random words to check the look without the other modules.
-- **Debug panel** (press **D**): add a word of any style and size, enable disappearing, clear the screen.
+- **Keep an area free of words** — by default the bottom centre, where the head of the person sitting in front of the
+  screen covers it. Shown, moved and resized in the debug panel; remembered separately for each screen.
+- **Make all bubbles smaller or bigger** per screen (default × 0.75, for big TVs), so more words fit.
+- **Debug panel** (press **D**): add a word of any style and size, enable disappearing, clear the screen,
+  no-word zone, size of all bubbles.
 - **Work completely offline:** no external fonts, libraries or servers are needed.
 
 ## What it cannot do (and is not meant to)
@@ -26,8 +30,8 @@ Words are sent to it by another program (module 3) over WebSocket, or can be add
 - It does not recognise speech or choose words — that is modules 2 and 3.
 - It does not decide a word's style or size — it shows exactly what it receives.
 - It keeps no history: closing or reloading the page removes all bubbles. Logging is done by the other modules.
-- It does not synchronise screens. Two open pages receive the same words, but on monitors with different resolutions
-  the **arrangement** of the bubbles may differ.
+- It does not synchronise screens. With `&speaker=A` / `&speaker=B` in the address each page shows only the words of
+  its person; without it, every open page shows every word (and the arrangement may differ between monitors).
 - It does not wrap long text onto several lines: a word wider than the screen is scaled down to fit.
 - It has no access control: anyone who can connect to the WebSocket address can send words.
 - It is not meant for interaction: the cursor is hidden, text selection and right-click are disabled.
@@ -64,6 +68,9 @@ An unknown style is shown as `NEUTRAL`.
 ### Size
 
 The size is the font size in pixels, from 10 to 200 (values outside are clamped).
+On screen it is multiplied by the screen's size factor (debug panel, default **× 0.75**): `size 40` → 30 px.
+The gap between bubbles shrinks with the factor (16 px at × 1, 12 px at × 0.75, at least 8 px).
+Note for the method section: `bridge/logs` record the size the bridge sent, before this factor.
 If the size is missing or not a number, 32 is used. In JavaScript there are shortcuts:
 `Size.SMALL` (20), `Size.MEDIUM` (32), `Size.LARGE` (48), `Size.HUGE` (72).
 
@@ -74,7 +81,8 @@ On every change (new word, a bubble disappearing, window resize) all positions a
 1. The newest word is placed in the centre of the screen.
 2. Every other word looks for a free spot as close as possible to where it was, with a slight pull towards the centre.
    This keeps the picture stable, so bubbles do not jump around.
-3. There is always a gap between bubbles (16 px) and a margin to the screen edges (28 px).
+3. There is always a gap between bubbles (16 px × size factor) and a margin to the screen edges (28 px).
+   The no-word zone counts as an obstacle that is already there: no bubble may touch it.
 4. If this does not work out, three more strategies are tried (big words first, compact packing from the centre).
 5. If nothing works, the smallest bubble is removed and everything is tried again.
 
@@ -92,7 +100,8 @@ For the experiment press **F11** (full screen). For two monitors, open two windo
 | `interface.html` | Empty screen. Add words via the panel (D) or the browser console |
 | `interface.html?demo` | A random word every 1.2 s |
 | `interface.html?demo=500` | A random word every 500 ms |
-| `interface.html?ws=ws://localhost:8765` | Receive words from a program at this address |
+| `interface.html?ws=ws://localhost:8765` | Receive words from a program at this address (all words) |
+| `interface.html?ws=ws://localhost:8765&speaker=A` | Only words with `"speaker": "A"` — the screen behind person A. The window title becomes "Word Bubbles – A" |
 
 > If the page is not opened as a file but served over `http://` and `?ws=` is not given, it tries to connect to `ws://`
 > on the same address. If there is no WebSocket server there, it just keeps retrying quietly.
@@ -102,8 +111,19 @@ For the experiment press **F11** (full screen). For two monitors, open two windo
 
 - **Spawn bubble** — 6 buttons, each adds a random word of its style.
 - **Size of next bubble** — size of the next word (10–160 px).
+- **All bubbles on this screen** — size factor for every word, × 0.3 … × 1.5 (default × 0.75). Existing bubbles
+  resize immediately.
+- **No-word zone** — while the panel is open the zone is shown as a dashed yellow box. **Drag** it to move it,
+  drag the **yellow handles** to resize it; bubbles move out of the way at once. Untick to switch it off,
+  "Zone back to bottom centre" restores the default (28 % wide, 44 % high, at the bottom, centred).
+  Outside debug mode the zone is invisible.
 - **Bubbles disappearing** — make bubbles disappear after N seconds (1–600).
-- **Reset** — remove all bubbles.
+- **Remove all bubbles** — clear the screen.
+
+The zone and the size factor are saved in the browser (`localStorage`), **separately per screen**
+(`&speaker=A` and `&speaker=B`), and come back after a restart. The zone is stored in % of the screen, so F11 or
+another resolution keeps it in the same place. Set them once per TV before the first session, with the people
+sitting where they will sit. From the console: `WordBubbles.setScale(0.6)`, `WordBubbles.setZone({x: 0.3, w: 0.4})`.
 - The bottom line shows how many bubbles are on screen.
 
 While the panel is open the cursor is visible. Press D again to hide it.
@@ -130,7 +150,8 @@ Commands:
 ```
 `lifetime` with `0` means bubbles never disappear on their own.
 
-Extra fields are ignored, so sending e.g. `"speaker": "A"` is fine.
+`"speaker": "A"` is used by pages opened with `&speaker=...` to show only that person's words; other extra fields are ignored.
+Commands (`clear`, `lifetime`) always apply to every page.
 Empty words are ignored. Invalid JSON produces a warning in the browser console (F12) and is ignored as well.
 If the connection drops, the page reconnects every 2 seconds.
 
@@ -164,6 +185,8 @@ Style colours are changed in the CSS classes `.s-aggressive` … `.s-positive`.
 ## Tips
 
 - Before the experiment, check how everything looks on the real monitors with `?demo`.
+- Test in full screen (F11). In a small window big bubbles do not fit next to each other, so an older bubble is
+  removed to make room for the newest one — it looks as if a word was never shown.
 - The `Inter` font is not bundled. If it is not installed, a system font is used (Segoe UI, Roboto, Arial).
   To make both monitors look the same, run both windows from the same computer and browser.
 - Turn off monitor sleep and notifications for the duration of a session.

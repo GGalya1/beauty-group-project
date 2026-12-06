@@ -1,15 +1,34 @@
 {
   "mics": {
     "A": {
-      "name": "Microsoft Sound Mapper - Input",
+      "name": "Microphone (Realtek(R) Audio)",
       "hostapi": "MME"
     },
     "B": {
-      "name": "Microphone (Realtek(R) Audio)",
+      "name": "Headset (WH-CH720N)",
       "hostapi": "MME"
     }
   },
-  "calibration": null,
+  "calibration": {
+    "type": "calibration",
+    "offsets": {
+      "A": 0.0,
+      "B": 4.7
+    },
+    "crosstalk_margin": 6.0,
+    "headroom_db": 13.5,
+    "quality": "good",
+    "levels": {
+      "A": {
+        "A": -19.7,
+        "B": -37.9
+      },
+      "B": {
+        "A": -42.3,
+        "B": -33.5
+      }
+    }
+  },
   "screens": 2,
   "listener_args": [],
   "bridge_args": [

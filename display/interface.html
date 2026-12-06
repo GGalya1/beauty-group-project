@@ -169,10 +169,67 @@
     color: #e4e6eb;
   }
   #debug .stat { margin-top: 10px; font-size: 11px; color: #5f6778; text-align: center; }
+  #debug button:disabled { opacity: 0.4; cursor: default; filter: none; }
+  #debug .reset.small { margin-top: 8px; padding: 6px; font-weight: 500; }
+  #debug hr { border: 0; border-top: 1px solid #2f3542; margin: 16px 0 0; }
+
+  /* ---------- No-word zone (e.g. where the person's head covers the screen) ----------
+     Invisible during the experiment; in debug mode it is shown and can be moved / resized. */
+  #zone {
+    position: fixed;
+    z-index: 2147483646;
+    box-sizing: border-box;
+    border: 2px dashed rgba(255, 200, 87, 0.85);
+    background: repeating-linear-gradient(45deg, rgba(255, 200, 87, 0.07) 0 14px, rgba(255, 200, 87, 0.02) 14px 28px);
+    border-radius: 10px;
+    cursor: move;
+    touch-action: none;
+    display: none;
+  }
+  body.debug #zone.on { display: block; }
+  #zone .lbl {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 8px;
+    text-align: center;
+    color: rgba(255, 200, 87, 0.9);
+    font: 600 14px/1.35 "Inter", "Segoe UI", Roboto, Arial, sans-serif;
+    pointer-events: none;
+  }
+  #zone .lbl small { font-weight: 400; font-size: 12px; opacity: 0.75; }
+  #zone .h {                              /* handles sit INSIDE the box: usable at the screen edges too */
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    background: #ffc857;
+    border: 2px solid #0c0e14;
+    border-radius: 4px;
+    box-sizing: border-box;
+  }
+  #zone .h[data-dir=nw] { left: 3px;  top: 3px;    cursor: nwse-resize; }
+  #zone .h[data-dir=n]  { left: calc(50% - 9px); top: 3px;    cursor: ns-resize; }
+  #zone .h[data-dir=ne] { right: 3px; top: 3px;    cursor: nesw-resize; }
+  #zone .h[data-dir=e]  { right: 3px; top: calc(50% - 9px);   cursor: ew-resize; }
+  #zone .h[data-dir=se] { right: 3px; bottom: 3px; cursor: nwse-resize; }
+  #zone .h[data-dir=s]  { left: calc(50% - 9px); bottom: 3px; cursor: ns-resize; }
+  #zone .h[data-dir=sw] { left: 3px;  bottom: 3px; cursor: nesw-resize; }
+  #zone .h[data-dir=w]  { left: 3px;  top: calc(50% - 9px);   cursor: ew-resize; }
 </style>
 </head>
 <body>
 <div id="stage"></div>
+
+<div id="zone">
+  <div class="lbl">No words here<small id="zone-info"></small><small>drag to move · handles to resize</small></div>
+  <div class="h" data-dir="nw"></div><div class="h" data-dir="n"></div><div class="h" data-dir="ne"></div>
+  <div class="h" data-dir="e"></div><div class="h" data-dir="se"></div><div class="h" data-dir="s"></div>
+  <div class="h" data-dir="sw"></div><div class="h" data-dir="w"></div>
+</div>
 
 <div id="debug">
   <h3>Debug <kbd>Press D to hide</kbd></h3>
@@ -182,6 +239,17 @@
   <div class="label"><span>Size of next bubble</span><span id="dbg-size-val">32 px</span></div>
   <input type="range" id="dbg-size" min="10" max="160" step="1" value="32">
 
+  <hr>
+  <div class="label"><span>All bubbles on this screen</span><span id="dbg-scale-val">× 0.75</span></div>
+  <input type="range" id="dbg-scale" min="0.3" max="1.5" step="0.05" value="0.75">
+
+  <div class="row">
+    <input type="checkbox" id="dbg-zone" checked>
+    <label for="dbg-zone">No-word zone (yellow box)</label>
+  </div>
+  <button class="reset small" id="dbg-zone-reset">Zone back to bottom centre</button>
+  <hr>
+
   <div class="row">
     <input type="checkbox" id="dbg-fade">
     <label for="dbg-fade">Bubbles disappearing</label>
@@ -189,7 +257,7 @@
     <span>s</span>
   </div>
 
-  <button class="reset" id="dbg-reset">Reset</button>
+  <button class="reset" id="dbg-reset">Remove all bubbles</button>
   <div class="stat" id="dbg-stat">0 bubbles</div>
 </div>
 
@@ -231,6 +299,30 @@
     minFont: 10,
     maxFont: 200,
     lifetimeMs: 0,     // 0 = bubbles stay until pushed out; otherwise they disappear after this many ms
+    scale: 0.75,       // every size is multiplied by this (big TVs: smaller bubbles, more words fit)
+  };
+
+  /* ------------------- Per-screen settings (saved in the browser) -------------------
+   * The no-word zone and the size factor are set in the debug panel and remembered per screen
+   * (?speaker=A and ?speaker=B separately), so each TV keeps its own setting across restarts.
+   * The zone is stored as fractions of the screen, so it survives F11 / another resolution.
+   * ---------------------------------------------------------------------------------- */
+  const params = new URLSearchParams(location.search);
+  const screenName = (params.get('speaker') || 'all').trim().toUpperCase() || 'ALL';
+  const STORE_KEY = 'wordbubbles:screen:' + screenName;
+  // Default: bottom centre, where the head of the person sitting in front of the screen is
+  const DEFAULT_ZONE = Object.freeze({ on: true, x: 0.36, y: 0.56, w: 0.28, h: 0.44 });
+  const settings = { zone: { ...DEFAULT_ZONE }, scale: CONFIG.scale };
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+      if (saved.zone && ['x', 'y', 'w', 'h'].every(k => Number.isFinite(saved.zone[k])))
+        settings.zone = { on: saved.zone.on !== false, x: saved.zone.x, y: saved.zone.y, w: saved.zone.w, h: saved.zone.h };
+      if (Number.isFinite(saved.scale)) settings.scale = saved.scale;
+    }
+  } catch (e) { /* no storage (private window, file:// restrictions): defaults */ }
+  const saveSettings = () => {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (e) { /* not saved, still works */ }
   };
 
   const stage = document.getElementById('stage');
@@ -341,9 +433,18 @@
     return best;
   }
 
+  // The no-word zone in pixels, in the same {x, y (centre), w, h} form as a placed bubble, or null if switched off.
+  // It is treated like a bubble that is already there: nothing may overlap it (plus the gap).
+  function zoneRect() {
+    const z = settings.zone;
+    if (!z.on || z.w <= 0 || z.h <= 0) return null;
+    return { x: (z.x + z.w / 2) * W, y: (z.y + z.h / 2) * H, w: z.w * W, h: z.h * H };
+  }
+
   // Places bubbles in the given order; returns Map(bubble -> {x, y}) or null if one doesn't fit
   function tryPlace(order, preferred) {
-    const placed = [];
+    const z = zoneRect();
+    const placed = z ? [z] : [];
     const targets = new Map();
     for (const b of order) {
       const p = preferred(b);
@@ -373,7 +474,8 @@
       // no arrangement can exist, so skip straight to removing the smallest.
       const g = CONFIG.gap, m = CONFIG.margin;
       const needed = byAge.reduce((s, b) => s + (b.w + g) * (b.h + g), 0);
-      const available = (W - 2 * m + g) * (H - 2 * m + g);
+      const zr = zoneRect();
+      const available = (W - 2 * m + g) * (H - 2 * m + g) - (zr ? zr.w * zr.h : 0);
 
       const targets = needed <= available && (
         // A: newest in the center, others close to where they were (keeps the scene stable)
@@ -392,8 +494,14 @@
           x0 = Math.min(x0, p.x - b.w / 2); x1 = Math.max(x1, p.x + b.w / 2);
           y0 = Math.min(y0, p.y - b.h / 2); y1 = Math.max(y1, p.y + b.h / 2);
         }
-        const sx = clamp(cx - (x0 + x1) / 2, m - x0, W - m - x1);
-        const sy = clamp(cy - (y0 + y1) / 2, m - y0, H - m - y1);
+        let sx = clamp(cx - (x0 + x1) / 2, m - x0, W - m - x1);
+        let sy = clamp(cy - (y0 + y1) / 2, m - y0, H - m - y1);
+        // ... but never into the no-word zone: shift less, or not at all
+        if (zr) {
+          const fits = f => [...targets].every(([b, p]) => !collides(b, p.x + sx * f, p.y + sy * f, [zr]));
+          const f = [1, 0.5, 0.25, 0.125].find(fits) ?? 0;
+          sx *= f; sy *= f;
+        }
         for (const [b, p] of targets) { b.tx = p.x + sx; b.ty = p.y + sy; }
         return;
       }
@@ -409,31 +517,49 @@
     if (!text) return null;
 
     const st = normalizeStyle(style);
-    let fs = clamp(Number(size) || Size.MEDIUM, CONFIG.minFont, CONFIG.maxFont);
+    const requested = clamp(Number(size) || Size.MEDIUM, CONFIG.minFont, CONFIG.maxFont);
 
     const el = document.createElement('div');
     el.className = 'bubble s-' + st.toLowerCase();
     el.textContent = text;
-    el.style.fontSize = fs + 'px';
     el.style.zIndex = String(nextId);
     stage.appendChild(el);
-    let w = el.offsetWidth, h = el.offsetHeight;
 
-    // A word too big for the screen is scaled down to fit
-    const k = Math.min(1, (W - 2 * CONFIG.margin) / w, (H - 2 * CONFIG.margin) / h);
-    if (k < 1) {
-      fs = Math.max(CONFIG.minFont, fs * k * 0.98);
-      el.style.fontSize = fs + 'px';
-      w = el.offsetWidth; h = el.offsetHeight;
-    }
-
-    const b = { id: nextId++, el, word: text, style: st, size: fs, w, h,
+    const b = { id: nextId++, el, word: text, style: st, requested, size: 0, w: 0, h: 0,
                 tx: W / 2, ty: H / 2, dx: W / 2, dy: H / 2,
                 born: performance.now(), dying: 0, phase: Math.random() * 6.283 };
+    measure(b);
     bubbles.push(b);
     layout();
     return b.id;
   }
+
+  // Font size on screen = requested size x CONFIG.scale; measures the bubble.
+  function measure(b) {
+    let fs = clamp(b.requested * CONFIG.scale, CONFIG.minFont, CONFIG.maxFont);
+    b.el.style.fontSize = fs + 'px';
+    let w = b.el.offsetWidth, h = b.el.offsetHeight;
+    // A word too big for the screen is scaled down to fit
+    const k = Math.min(1, (W - 2 * CONFIG.margin) / w, (H - 2 * CONFIG.margin) / h);
+    if (k < 1) {
+      fs = Math.max(CONFIG.minFont, fs * k * 0.98);
+      b.el.style.fontSize = fs + 'px';
+      w = b.el.offsetWidth; h = b.el.offsetHeight;
+    }
+    b.size = fs; b.w = w; b.h = h;
+  }
+
+  // Size factor for all bubbles of this screen (also resizes the ones already shown).
+  // The gap between bubbles shrinks with it (16 px at x1, at least 8 px), so more words fit.
+  function setScale(factor) {
+    const f = clamp(Number(factor) || 1, 0.2, 3);
+    CONFIG.scale = f;
+    CONFIG.gap = Math.round(clamp(16 * f, 8, 16));
+    for (const b of alive()) measure(b);
+    layout();
+    return f;
+  }
+  setScale(settings.scale);
 
   function clear() {
     bubbles.forEach(removeBubble);
@@ -492,7 +618,60 @@
   window.Size = Size;
   window.addWord = addWord;
   window.WordBubbles = { addWord, clear, setLifetime, Style, Size, config: CONFIG,
+                         setScale: f => { settings.scale = setScale(f); saveSettings(); syncPanel(); },
+                         setZone: z => { settings.zone = { ...settings.zone, ...z }; saveSettings(); zoneChanged(true); },
+                         get zone() { return { ...settings.zone }; },
                          get count() { return alive().length; } };
+
+  /* --------------------------- No-word zone editor --------------------------- */
+
+  const zoneEl = document.getElementById('zone');
+  const zoneInfo = document.getElementById('zone-info');
+  let syncPanel = () => {};                     // set by the debug panel
+  let layoutQueued = false;
+
+  function zoneChanged(relayout) {
+    const z = settings.zone;
+    zoneEl.classList.toggle('on', z.on);
+    zoneEl.style.left = z.x * 100 + '%';
+    zoneEl.style.top = z.y * 100 + '%';
+    zoneEl.style.width = z.w * 100 + '%';
+    zoneEl.style.height = z.h * 100 + '%';
+    zoneInfo.textContent = `${Math.round(z.w * 100)} % × ${Math.round(z.h * 100)} % of the screen`;
+    if (relayout && !layoutQueued) {           // at most one re-layout per frame while dragging
+      layoutQueued = true;
+      requestAnimationFrame(() => { layoutQueued = false; layout(); });
+    }
+  }
+  zoneChanged(false);
+
+  let drag = null;
+  zoneEl.addEventListener('pointerdown', e => {
+    if (!document.body.classList.contains('debug') || e.button !== 0) return;
+    drag = { dir: e.target.dataset.dir || 'move', x: e.clientX, y: e.clientY, z: { ...settings.zone } };
+    zoneEl.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  });
+  zoneEl.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = (e.clientX - drag.x) / W, dy = (e.clientY - drag.y) / H, o = drag.z, d = drag.dir;
+    const minW = 60 / W, minH = 60 / H;
+    let x0 = o.x, y0 = o.y, x1 = o.x + o.w, y1 = o.y + o.h;
+    if (d === 'move') {
+      const mx = clamp(dx, -x0, 1 - x1), my = clamp(dy, -y0, 1 - y1);
+      x0 += mx; x1 += mx; y0 += my; y1 += my;
+    } else {
+      if (d.includes('w')) x0 = clamp(x0 + dx, 0, x1 - minW);
+      if (d.includes('e')) x1 = clamp(x1 + dx, x0 + minW, 1);
+      if (d.includes('n')) y0 = clamp(y0 + dy, 0, y1 - minH);
+      if (d.includes('s')) y1 = clamp(y1 + dy, y0 + minH, 1);
+    }
+    settings.zone = { ...settings.zone, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    zoneChanged(true);
+  });
+  const endDrag = () => { if (drag) { drag = null; saveSettings(); } };
+  zoneEl.addEventListener('pointerup', endDrag);
+  zoneEl.addEventListener('pointercancel', endDrag);
 
   /* ----------------------------- Random words ----------------------------- */
 
@@ -547,6 +726,32 @@
 
     resetBtn.addEventListener('click', clear);
 
+    // Size of all bubbles on this screen + the no-word zone (both saved per screen)
+    const scaleIn = document.getElementById('dbg-scale');
+    const scaleVal = document.getElementById('dbg-scale-val');
+    const zoneChk = document.getElementById('dbg-zone');
+    const zoneReset = document.getElementById('dbg-zone-reset');
+    syncPanel = () => {
+      scaleIn.value = settings.scale;
+      scaleVal.textContent = '× ' + Number(settings.scale).toFixed(2);
+      zoneChk.checked = settings.zone.on;
+      zoneReset.disabled = !settings.zone.on;
+    };
+    syncPanel();
+    scaleIn.addEventListener('input', () => {
+      settings.scale = setScale(scaleIn.value);
+      syncPanel();
+    });
+    scaleIn.addEventListener('change', saveSettings);
+    zoneChk.addEventListener('change', () => {
+      settings.zone = { ...settings.zone, on: zoneChk.checked };
+      saveSettings(); syncPanel(); zoneChanged(true);
+    });
+    zoneReset.addEventListener('click', () => {
+      settings.zone = { ...DEFAULT_ZONE };
+      saveSettings(); syncPanel(); zoneChanged(true);
+    });
+
     // D key, matched by physical key code so it works with any keyboard layout
     addEventListener('keydown', e => {
       if (e.code !== 'KeyD' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
@@ -570,9 +775,10 @@
    *      — control messages: {"cmd":"clear"}, {"cmd":"lifetime","seconds":10}
    *  When the page is opened from the bridge itself (http://localhost:8765)
    *  it connects to the bridge automatically, no ?ws= needed.
+   *  index.html?ws=...&speaker=A
+   *      — this screen stands behind person A: it shows only words with
+   *        "speaker": "A" (commands like clear still apply). Without it: all words.
    * ------------------------------------------------------------------------ */
-
-  const params = new URLSearchParams(location.search);
 
   if (params.has('demo')) {
     const SIZES = [16, 20, 24, 28, 32, 40, 48, 64, 80];
@@ -585,10 +791,13 @@
 
   const wsUrl = params.get('ws') ||
     (location.protocol === 'http:' && !params.has('demo') ? `ws://${location.host}` : null);
+  const onlySpeaker = (params.get('speaker') || '').trim().toUpperCase();
+  if (onlySpeaker) document.title = `Word Bubbles – ${onlySpeaker}`;   // window title: which monitor it belongs on
   const handle = m => {
     if (!m || typeof m !== 'object') return;
     if (m.cmd === 'clear') clear();
     else if (m.cmd === 'lifetime') setLifetime(m.seconds);
+    else if (onlySpeaker && m.speaker && String(m.speaker).toUpperCase() !== onlySpeaker) return;   // the other person's word
     else addWord(m.word, m.style, m.size);
   };
   if (wsUrl) {

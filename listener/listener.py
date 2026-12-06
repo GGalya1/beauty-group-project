@@ -10,6 +10,7 @@ Whoever wants the transcript connects to it (WebSocket) or reads its stdout (--j
     python listener.py --list-devices                  which microphones exist
     python listener.py --mic A=1 --mic B=3 --meter     check levels / crosstalk, no recognition
     python listener.py --mic A=1 --mic B=3             listen and transcribe
+    python listener.py --mic A=5:L --mic B=5:R         one stereo receiver (DJI Mic Mini 2, mode S): left = A, right = B
     python listener.py --file A=a.wav --file B=b.wav   transcribe recordings instead of mics
     python report.py transcripts/<session>.jsonl       check a session afterwards (lost audio, delays, ...)
 
@@ -228,10 +229,34 @@ class Vad:
 
 
 # ============================================================================
-#  Audio sources: a live microphone or a WAV file.
-#  Both yield (16-bit mono block, index of its first sample). The index counts ALL audio the device delivered,
+#  Audio sources: a live microphone, one channel of a stereo receiver, or a WAV file.
+#  All yield (16-bit mono block, index of its first sample). The index counts ALL audio the device delivered,
 #  so blocks that had to be dropped show up as a jump and the clock stays right.
 # ============================================================================
+CHANNEL_NAMES = {"L": 0, "LEFT": 0, "R": 1, "RIGHT": 1}
+
+
+def channel_name(ch: int) -> str:
+    return {0: "left", 1: "right"}.get(ch, f"channel {ch + 1}")
+
+
+def drop_oldest_put(q: queue.Queue, item) -> None:
+    """Put a block into a full-or-not queue. If the recogniser is QUEUE_S behind real time, drop the OLDEST audio in
+    one piece (keeping the newest second): words on the screen 5 s late are useless, and one cut damages fewer
+    utterances than many small holes."""
+    while True:
+        try:
+            q.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                while q.qsize() > KEEP_AFTER_DROP_S / BLOCK_S:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+
+
+
 class MicSource:
     kind = "mic"
 
@@ -274,20 +299,7 @@ class MicSource:
             pos[0] += frames
             with self._lock:  # when sample 0 must have been recorded, judging by this block's arrival
                 self._est.append(time.time() - pos[0] / self.rate)
-            item = (bytes(indata), start)
-            while True:
-                try:
-                    q.put_nowait(item)
-                    return
-                except queue.Full:
-                    # The recogniser is QUEUE_S behind real time. Drop the OLDEST audio in one piece (keeping the
-                    # newest second): words on the screen 5 s late are useless, and one cut damages fewer
-                    # utterances than many small holes.
-                    try:
-                        while q.qsize() > KEEP_AFTER_DROP_S / BLOCK_S:
-                            q.get_nowait()
-                    except queue.Empty:
-                        pass
+            drop_oldest_put(q, (bytes(indata), start))
 
         try:
             with sd.RawInputStream(samplerate=self.rate, blocksize=int(self.rate * BLOCK_S),
@@ -308,6 +320,173 @@ class MicSource:
                     yield block, start
         finally:
             self._q = None
+
+
+class SharedInput:
+    """One device that carries SEVERAL people, e.g. the receiver of the DJI Mic Mini 2 in Stereo mode: transmitter 1
+    on the left channel, transmitter 2 on the right. The device is opened ONCE with all its channels and every
+    channel goes to its own speaker (SplitMicSource). One stream = one clock for both people (the crosstalk filter
+    compares exactly the same moments) and the device is never opened twice."""
+
+    _registry: dict = {}
+    _registry_lock = threading.Lock()
+
+    @classmethod
+    def for_device(cls, device) -> "SharedInput":
+        with cls._registry_lock:
+            if device not in cls._registry:
+                cls._registry[device] = cls(device)
+            return cls._registry[device]
+
+    def __init__(self, device):
+        self.device = device
+        self.label = str(device)
+        self.rate = 0
+        self.nch = 0
+        self.overflows = 0
+        self.generation = 0        # +1 every time the stream is closed; blocks of an old stream are not used
+        self.queues: dict[int, queue.Queue] = {}
+        self._lock = threading.Lock()          # open / close / users. NEVER taken in the audio callback:
+        self._est_lock = threading.Lock()      # stream.stop() waits for the callback, that would deadlock
+        self._est: collections.deque = collections.deque(maxlen=int(30 / BLOCK_S))
+        self._users = 0
+        self._stream = None
+        self._pos = 0
+
+    def register(self, ch: int) -> None:
+        self.queues.setdefault(ch, queue.Queue(maxsize=int(QUEUE_S / BLOCK_S)))
+
+    def clock(self) -> float:
+        """Wall-clock time of the stream's sample 0 (least delayed block of the last 30 s, see MicSource)."""
+        with self._est_lock:
+            return min(self._est) if self._est else time.time()
+
+    def _open(self) -> None:
+        import sounddevice as sd
+
+        info = sd.query_devices(self.device, "input")
+        self.label = info["name"]
+        need = max(self.queues) + 1
+        if info["max_input_channels"] < need:
+            raise RuntimeError(
+                f"'{info['name']}' delivers {info['max_input_channels']} channel(s), but {channel_name(need - 1)} "
+                f"is needed. A wireless receiver must be in STEREO mode (DJI: mode 'S'), and the computer must "
+                f"use it as a stereo device")
+        self.nch = need
+        try:
+            sd.check_input_settings(device=self.device, samplerate=16000, channels=self.nch, dtype="int16")
+            self.rate = 16000
+        except Exception:
+            self.rate = int(info["default_samplerate"])
+        self._pos = 0
+        with self._est_lock:
+            self._est.clear()
+        nch, queues, gen = self.nch, dict(self.queues), self.generation
+
+        def callback(indata, frames, t, status):
+            if status.input_overflow:
+                self.overflows += 1
+            start = self._pos
+            self._pos += frames
+            with self._est_lock:
+                self._est.append(time.time() - self._pos / self.rate)
+            a = array("h")
+            a.frombytes(bytes(indata))
+            for ch, q in queues.items():                # interleaved L R L R ... -> one mono block per channel
+                drop_oldest_put(q, (a[ch::nch].tobytes(), start, gen))
+
+        stream = sd.RawInputStream(samplerate=self.rate, blocksize=int(self.rate * BLOCK_S), device=self.device,
+                                   channels=self.nch, dtype="int16", callback=callback)
+        stream.start()
+        self._stream = stream
+
+    def _close(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:  # noqa: BLE001 - an unplugged device may fail to close; it is gone anyway
+                pass
+            self._stream = None
+        self.generation += 1
+
+    def acquire(self, ch: int) -> int:
+        """Start using channel `ch`; opens the device if nobody uses it yet. Returns the stream's generation."""
+        with self._lock:
+            if self._stream is None:
+                self._open()
+            self._users += 1
+            q = self.queues[ch]
+            try:
+                while True:                              # leftovers from an earlier attempt
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+            return self.generation
+
+    def release(self) -> None:
+        with self._lock:
+            self._users -= 1
+            if self._users <= 0:
+                self._users = 0
+                self._close()
+
+    def failed(self, generation: int) -> None:
+        """A speaker got no audio for 3 s: close the stream, so the next acquire() opens the device again
+        (the other speaker notices the new generation and reconnects too)."""
+        with self._lock:
+            if generation == self.generation:
+                self._close()
+
+
+class SplitMicSource:
+    """One channel of a SharedInput: the same interface as MicSource."""
+    kind = "mic"
+
+    def __init__(self, device, channel: int):
+        self.shared = SharedInput.for_device(device)
+        self.channel = channel
+        self.shared.register(channel)
+        self.label = f"{device} [{channel_name(channel)}]"
+        self.rate = 0
+        self.t0 = 0.0
+
+    @property
+    def overflows(self) -> int:
+        return self.shared.overflows
+
+    def backlog(self) -> float:
+        return self.shared.queues[self.channel].qsize() * BLOCK_S
+
+    def blocks(self, stop: threading.Event):
+        gen = self.shared.acquire(self.channel)
+        self.rate = self.shared.rate
+        self.label = f"{self.shared.label} [{channel_name(self.channel)}]"
+        q = self.shared.queues[self.channel]
+        base, n = None, 0
+        try:
+            while not stop.is_set():
+                try:
+                    block, start, g = q.get(timeout=3)
+                except queue.Empty:
+                    self.shared.failed(gen)
+                    raise RuntimeError("no audio from the receiver for 3 s (unplugged / switched off?)") from None
+                if g != gen:
+                    raise RuntimeError("the receiver was opened again after a dropout")
+                if base is None:
+                    base = start            # this speaker's sample 0 (the stream may have run before)
+                if n % 10 == 0:
+                    self.t0 = self.shared.clock() + base / self.rate
+                n += 1
+                yield block, start - base
+        finally:
+            self.shared.release()
+
+
+def make_mic_source(value):
+    """value from parse_specs('--mic'): (device, channel or None)."""
+    device, channel = value
+    return MicSource(device) if channel is None else SplitMicSource(device, channel)
 
 
 class FileClock:
@@ -867,7 +1046,9 @@ class Hub:
                     self.warn(("same_mic", a, b),
                               f"{a} and {b} sound exactly the same - they are most likely the SAME microphone "
                               f"(e.g. 'Microsoft Sound Mapper' is only another name for the default mic). "
-                              f"Words cannot be assigned to the right person. Choose two different microphones.",
+                              f"Words cannot be assigned to the right person. Choose two different microphones. "
+                              f"(Both channels of one wireless receiver? It mixes both transmitters: switch it to "
+                              f"Stereo mode, DJI: 'S'.)",
                               code="same_microphone", speakers=[a, b])
 
 
@@ -1033,16 +1214,41 @@ def parse_specs(specs: list[str], what: str):
             sys.exit(f"{what} {spec!r}: every speaker needs a unique name, e.g. A=1")
         names.add(name)
         value = value.strip()
-        if what == "--mic" and value.lower() == "default":
-            value = None                      # the system's default microphone
-        elif what == "--mic" and value.isdigit():
-            value = int(value)
-        if value in values:
+        if what == "--mic":
+            value = parse_mic_value(value, spec)
+            device, channel = value
+            # the same device twice is only allowed as different channels of one stereo receiver
+            clash = any(d == device and (c is None or channel is None or c == channel) for d, c in values)
+        else:
+            clash = value in values
+        if clash:
             sys.exit(f"{what} {spec!r}: the same {'microphone' if what == '--mic' else 'file'} is used twice. "
-                     "Every person needs their own.")
+                     "Every person needs their own (or their own channel of a stereo receiver, e.g. A=5:L B=5:R).")
         values.add(value)
         out.append((name, value))
     return out
+
+
+def parse_mic_value(value: str, spec: str):
+    """'3' / 'default' / 'part of a name', optionally with ':L', ':R' or ':<channel number>' for one channel of a
+    stereo device (e.g. the DJI receiver: A=3:L B=3:R). Returns (device, channel index or None)."""
+    channel = None
+    head, sep, tail = value.rpartition(":")
+    if sep and head:
+        t = tail.strip().upper()
+        if t in CHANNEL_NAMES:
+            channel = CHANNEL_NAMES[t]
+        elif t.isdigit() and 1 <= int(t) <= 32:
+            channel = int(t) - 1
+        if channel is not None:
+            value = head.strip()
+    if value.lower() == "default":
+        return None, channel                  # the system's default microphone
+    if value.isdigit():
+        return int(value), channel
+    if not value:
+        sys.exit(f"--mic {spec!r}: no microphone given")
+    return value, channel
 
 
 def parse_offsets(specs: list[str]) -> dict[str, float]:
@@ -1081,7 +1287,8 @@ def calibrate(args) -> None:
             problems.append(f"{ev['speaker']}: {ev['message']}")
             say(f"[{ev['speaker']}] ERROR {ev['message']}")
 
-    channels = [Channel(n, MicSource(d), None, args, emit, levels, stop, None) for n, d in specs]
+    channels = [Channel(n, make_mic_source(d), None, args, emit, levels, stop, None) for n, d in specs]
+    split = any(isinstance(ch.source, SplitMicSource) for ch in channels)
     for ch in channels:
         ch.start()
     time.sleep(1.5)
@@ -1124,14 +1331,30 @@ def calibrate(args) -> None:
     for who in names:
         if results[who][who] < -55:
             say(f"  ! Person {who} is very quiet on their own mic ({results[who][who]:.0f} dB): wrong device, muted, or too far away?")
-    if abs(d_a) < 1.0 and abs(d_b) < 1.0:
-        say("  ! Both microphones measured the same for both people: they are most likely the SAME microphone"
-            " (e.g. 'Microsoft Sound Mapper' = the default mic). Choose two different devices.")
+    # each person clearly louder on the OTHER mic: the microphones (or the receiver's channels) are swapped
+    swapped = d_a < -3 and d_b < -3
+    mixed = quality == "poor" and not swapped and abs(d_a + d_b) < 3
+    if swapped:
+        say(f"  ! Person {a} is louder on mic {b} and person {b} louder on mic {a}: the microphones are SWAPPED."
+            + (" (Transmitter 1 = left channel = person A, transmitter 2 = right = person B.)" if split else "")
+            + " Swap them (start.py offers this), then calibrate again.")
+    elif abs(d_a) < 1.0 and abs(d_b) < 1.0:
+        if split:
+            say("  ! Both channels of the receiver are identical: it MIXES both transmitters into one signal"
+                " (DJI: mode 'M' instead of 'S'). Switch the receiver to Stereo mode, or use two receivers.")
+        else:
+            say("  ! Both microphones measured the same for both people: they are most likely the SAME microphone"
+                " (e.g. 'Microsoft Sound Mapper' = the default mic). Choose two different devices.")
     elif quality == "poor":
-        say("  ! The two mics hear both people almost equally. Put each mic closer to its own person"
-            " (headset / lavalier), or further apart. Otherwise words may be assigned to the wrong person.")
+        if split and mixed:
+            say("  ! Both channels of the receiver carry both people (only the volume differs): it is not in Stereo"
+                " mode (DJI: 'Ms' = mono + safety track). Switch it to 'S', or use two receivers.")
+        else:
+            say("  ! The two mics hear both people almost equally. Put each mic closer to its own person"
+                " (headset / lavalier, clipped ~20 cm below the chin), or further apart."
+                " Otherwise words may be assigned to the wrong person.")
     result = {"type": "calibration", "offsets": {a: 0.0, b: offset_b}, "crosstalk_margin": margin,
-              "headroom_db": headroom, "quality": quality, "levels": results}
+              "headroom_db": headroom, "quality": quality, "levels": results, "swapped": swapped}
     if json_mode:
         print(json.dumps(result), flush=True)
     else:
@@ -1150,9 +1373,12 @@ def list_devices() -> None:
             api = sd.query_hostapis(d["hostapi"])["name"]
             mark = "*" if i == default_in else " "
             alias = "   <- only another name for the default mic, don't use" if is_alias_device(d["name"]) else ""
-            print(f" {mark}{i:>3}  {d['name']}   [{api}, {int(d['default_samplerate'])} Hz]{alias}")
+            ch = d["max_input_channels"]
+            print(f" {mark}{i:>3}  {d['name']}   [{api}, {int(d['default_samplerate'])} Hz, {ch} ch]{alias}")
     print("\n * = system default.  On Windows the same mic appears once per audio API; any of them works,"
-          "\n     'Windows WASAPI' usually has the lowest latency. Never give the same physical mic to two people.")
+          "\n     'Windows WASAPI' usually has the lowest latency. Never give the same physical mic to two people."
+          "\n     A stereo wireless receiver (2 ch, e.g. DJI Mic Mini 2 in mode S) carries both people:"
+          "\n     --mic A=<number>:L --mic B=<number>:R")
 
 
 async def run(args) -> None:
@@ -1174,7 +1400,7 @@ async def run(args) -> None:
     channels = []
     t0, clock = time.time(), FileClock()
     for name, dev in parse_specs(args.mic, "--mic"):
-        channels.append(Channel(name, MicSource(dev), model, args, emit, levels, stop, record_dir))
+        channels.append(Channel(name, make_mic_source(dev), model, args, emit, levels, stop, record_dir))
     for name, path in parse_specs(args.file, "--file"):
         if not Path(path).is_file():
             sys.exit(f"--file {name}={path}: file not found")
@@ -1224,7 +1450,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_argument_group("audio input")
     src.add_argument("--mic", action="append", default=[], metavar="NAME=DEVICE",
-                     help="microphone number (or part of its name) from --list-devices; one per speaker")
+                     help="microphone number (or part of its name) from --list-devices; one per speaker."
+                          " One channel of a stereo receiver: A=5:L B=5:R")
     src.add_argument("--file", action="append", default=[], metavar="NAME=FILE.wav",
                      help="transcribe a 16-bit WAV file instead of a microphone")
     src.add_argument("--fast", action="store_true", help="with --file: process as fast as possible, not in real time")

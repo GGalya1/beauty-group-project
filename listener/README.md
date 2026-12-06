@@ -133,10 +133,12 @@ python listener.py --list-devices
 ```
 Input devices (use the number with --mic A=<number>):
 
- *  1  Microphone (Jabra Evolve 20)   [Windows WASAPI, 16000 Hz]
-    3  Microphone (USB Audio Device)  [Windows WASAPI, 48000 Hz]
+ *  1  Microphone (Jabra Evolve 20)   [Windows WASAPI, 16000 Hz, 1 ch]
+    3  Microphone (USB Audio Device)  [Windows WASAPI, 48000 Hz, 1 ch]
+    5  Mikrofon (DJI MIC MINI)        [Windows WASAPI, 48000 Hz, 2 ch]
 ```
-The computer must see both microphones as two separate devices.
+The computer must see both microphones as two separate devices — **or** one stereo wireless receiver that carries
+both people on separate channels (see "One receiver for two people" below).
 Two identical USB headsets are fine; they are told apart by number.
 Avoid two Bluetooth headsets on one computer: in microphone mode their quality is poor,
 and two at once often do not work.
@@ -195,6 +197,25 @@ python listener.py --mic A=default --mic B="WH-1000"                            
 18:15:49  B   thank you that is great   (conf 0.95)
 ```
 Names can be anything: `--mic LEFT=1 --mic RIGHT=3`. A microphone can also be given by part of its name: `--mic A="Jabra"`.
+
+### One receiver for two people (DJI Mic Mini 2, Warm Box)
+
+A wireless system with two transmitters and **one** USB receiver appears as **one** device with 2 channels (`2 ch` in
+`--list-devices`). Give each person one channel: `:L` / `:R` (or `:1` / `:2`):
+
+```bash
+python listener.py --mic A=5:L --mic B=5:R --meter        # check: A talks -> '*' at A, B talks -> '*' at B
+python listener.py --mic A=5:L --mic B=5:R --calibrate
+python listener.py --mic A=5:L --mic B=5:R
+```
+- The device is opened **once** and split into its channels (`SharedInput`), so both people share one clock;
+  if the receiver drops out, both channels reconnect by themselves.
+- **The receiver must be in stereo mode.** DJI Mic Mini 2: mode **S** — transmitter 1 = left, transmitter 2 = right.
+  In mode M (mono) both channels are identical; in Ms (mono + safety track) both carry both people at different
+  volumes. The calibration recognises both cases and says so; at runtime the listener warns that A and B
+  "sound exactly the same".
+- A receiver with only 1 channel cannot be split: the listener stops that channel with an error that says so.
+- Transmitters swapped (transmitter 2 on person A)? The calibration notices ("SWAPPED") and `start.py` offers to swap.
 
 ### 5. Watch the live transcript
 
@@ -337,7 +358,7 @@ All models: https://alphacephei.com/vosk/models
 
 | Option | Default | Purpose |
 |---|---|---|
-| `--mic NAME=DEVICE` | — | Microphone (number, part of its name, or `default`); repeat for every person |
+| `--mic NAME=DEVICE` | — | Microphone (number, part of its name, or `default`); repeat for every person. `DEVICE:L` / `DEVICE:R` = one channel of a stereo receiver |
 | `--file NAME=FILE.wav` | — | Transcribe a 16-bit WAV file instead of a microphone |
 | `--fast` | off | With `--file`: don't wait for real time |
 | `--list-devices` | — | List microphones and exit |
@@ -443,3 +464,16 @@ Found in the test sessions of 30.10. and 18.11.2026 (`python report.py --all`):
 | A's words dropped / B's words given to A when B answered quickly | Crosstalk was decided for the whole utterance | Decided per word |
 | Longer utterances dropped as `low_confidence` (e.g. "this is one of his weird") | One average for the whole utterance | Only short utterances are rejected; each word keeps its own confidence for module 3 |
 | Sound cards' clocks drift apart during a session | `t0` was measured once | Re-estimated continuously |
+
+### December 2026, part 2: wireless clip-on microphones
+
+| New | How |
+|---|---|
+| DJI Mic Mini 2 / Warm Box: two people on one USB receiver | `--mic A=5:L --mic B=5:R`; the receiver is opened once and split into channels (`SharedInput`, `SplitMicSource`) |
+| Receiver in mono mode (both people mixed) | Calibration: "both channels of the receiver are identical / carry both people"; runtime: "same microphone" warning names the receiver |
+| Transmitters / microphones swapped | Calibration result has `"swapped": true`; `start.py` offers to swap A and B and calibrates again |
+| `--list-devices` | shows the number of channels (`2 ch`) |
+
+Tested in the simulation (`tests/`, fake stereo receiver `FAKE_SD_STEREO`): 56/56 words to the right person, as with
+two separate microphones; mono receiver warning; swapped calibration; receiver dropout with reconnection
+(`FAKE_SD_STALL`). **Not yet tested with the real DJI / Warm Box hardware.**

@@ -10,7 +10,7 @@ Bridge - module 3 of Word Bubbles.
     python bridge.py --analyzer claude    Claude chooses the words instead of the lexicons (needs an API key,
                                           see claude_analyzer.py); falls back to the lexicons if it does not answer
 
-Open the display on each monitor:  http://localhost:8765/?ws=ws://localhost:8765
+Open the screens:  http://localhost:8765/?ws=ws://localhost:8765&speaker=A   (behind person A; &speaker=B behind B)
 
 Console commands while running:  /clear  /pause  /resume  /lifetime <seconds>  /quit
 """
@@ -436,7 +436,8 @@ async def run(args) -> None:
 
     host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host
     say("=" * 70)
-    say(f" Display (open on each monitor):  http://{host}:{args.port}/?ws=ws://{host}:{args.port}")
+    say(f" Screen behind A:  http://{host}:{args.port}/?ws=ws://{host}:{args.port}&speaker=A")
+    say(f" Screen behind B:  http://{host}:{args.port}/?ws=ws://{host}:{args.port}&speaker=B")
     if claude:
         say(f" Words: Claude ({args.claude_model}), {args.context} earlier sentences as context;"
             f" lexicons if it does not answer within {args.claude_timeout:g} s")

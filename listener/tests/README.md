@@ -17,3 +17,10 @@ python latency.py slow.jsonl                    # how long after a word module 3
 ```
 `FAKE_VOSK_SLOW` = extra seconds per 100 ms block, `FAKE_VOSK_PARTIAL_COST` = seconds per word for every live preview,
 `QUEUE_S=2` = smaller audio queue (to see audio being skipped quickly).
+
+One stereo receiver for both people (like the DJI Mic Mini 2 in mode S): a.wav on the left channel, b.wav on the right.
+```bash
+FAKE_SD_STEREO="2=a.wav+b.wav" python run.py ../listener.py --mic A=2:L --mic B=2:R --json --no-save > st.jsonl
+python score.py st.jsonl                        # same result as with two microphones
+# FAKE_SD_STALL=6 ...  the first stream stops after 6 s (a dropout): both channels must reconnect
+```
