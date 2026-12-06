@@ -38,6 +38,9 @@ It does nothing else: it knows nothing about the website, bubbles or word styles
   so the crosstalk filter works even when their volumes are very different.
 - **Show a live transcript** in the browser for the experimenter.
 - **Record audio** to WAV (`--record`) and **transcribe recordings** later (`--file`), also faster than real time.
+  The recording is taken directly from the sound card, so it has no gaps even when recognition falls behind and skips
+  audio. `--record conditions` (what `start.py` uses): only between the bridge's start and stop commands, one file per
+  study condition. A `.json` next to each WAV gives the wall-clock time of its first sample (per segment).
 - **Save a transcript** of every session as a JSONL file.
 
 ## What it cannot do
@@ -378,7 +381,7 @@ All models: https://alphacephei.com/vosk/models
 | `--json` | off | Events to stdout (human-readable text goes to stderr) |
 | `--show-partials` | off | Also print unfinished utterances to the console |
 | `--log-partials` | off | Also save `partial` events in the transcript |
-| `--record` | off | Record audio to WAV |
+| `--record [always\|conditions]` | off | Record audio to WAV. `always` (= plain `--record`): from start to stop, `A.wav`. `conditions`: only while the bridge says so (`{"cmd":"record","action":"start","name":"P07-1-C2"}` / `pause` / `resume` / `stop` sent to the listener's WebSocket); one file per condition, `P07-1-C2-A.wav`. The listener answers every client with `{"type":"record","state":"recording"\|"paused"\|"idle"\|"off","name":...}` |
 | `--no-save` | off | Don't write a transcript |
 
 ---

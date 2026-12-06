@@ -44,7 +44,9 @@ DEFAULT_CONFIG = {
     "setup": None,                   # microphone setup used last time: "legacy", "dji" or "warmbox"
     "setups": {},                    # per setup: {"mics": {...}, "calibration": {...}}, filled by the setup
     "screens": 2,                    # display windows to open
-    "listener_args": [],             # extra options for listener.py, e.g. ["--record"]
+    "record": "conditions",          # audio: "conditions" = one WAV per condition and person (Play .. time up),
+                                     # "always" = everything from start to stop, false = no recording
+    "listener_args": [],             # extra options for listener.py, e.g. ["--min-confidence", "0.5"]
     "bridge_args": [],               # extra options for bridge.py, e.g. ["--mode", "final"]
     "display_port": 8765,
     "listener_port": 8766,
@@ -117,6 +119,14 @@ def ensure_nrc() -> None:
     from analyzer import download_nrc, find_nrc  # noqa: E402
     if not find_nrc():
         download_nrc()
+
+
+def check_disk_space() -> None:
+    """Audio: about 2 MB per minute and person (16 kHz, 16 bit) -> a 1-hour session of two people is ~230 MB."""
+    free_gb = shutil.disk_usage(ROOT).free / 1e9
+    if free_gb < 2:
+        say(f"\nWARNING: only {free_gb:.1f} GB free on the disk of {ROOT}. Recording needs ~0.25 GB per hour"
+            " and session - make space (or move old recordings to the university storage).")
 
 
 def load_config() -> dict:
@@ -477,6 +487,15 @@ def main() -> None:
         else:
             listener_cmd = ([PY, str(LISTENER), "--port", str(lport)] + mic_args(setup)
                             + calibration_args(setup) + cfg["listener_args"])
+            record = cfg.get("record", "conditions")
+            record = {True: "conditions", "true": "conditions"}.get(record, record)
+            if "--record" in listener_cmd:
+                pass                                 # given in listener_args: as written there
+            elif record in ("conditions", "always"):
+                listener_cmd += ["--record", record]
+                check_disk_space()
+            else:
+                say("\nNOTE: audio is NOT recorded (\"record\": false in config.json).")
             say("\nStarting the listener (loading the speech model can take ~10 s) ...")
             procs.append(subprocess.Popen(listener_cmd, stdin=subprocess.DEVNULL))
         procs.append(subprocess.Popen(bridge_cmd))   # the bridge keeps the console input: /clear, /pause ...

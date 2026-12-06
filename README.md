@@ -97,6 +97,10 @@ While running, type into the console: `/clear` (empty the screens), `/pause`, `/
 3. When the time is up the screens are cleared and the **survey QR code appears automatically**; the timer turns red.
 4. By hand: **Show card text**, then **▶ Play** for the next condition. After the last one: "Session finished".
 
+Audio is recorded **only while a condition runs**: Play starts one WAV per person (`P07-1-C2-A.wav`, `-B.wav`), the end of
+the time closes it; a pause is left out. The session bar shows **● REC P07-1-C2**; it blinks red
+**⚠ AUDIO NOT RECORDING** if a condition runs without recording (listener not running / `"record": false`).
+
 **Pause** stops the timer (no words while paused), **Play** continues. **Reset session** (asks first) goes back to
 "not started". The state is kept in the bridge: reloading the page does not lose the timer. Between the conditions
 (and after the last one) no words are shown even if the QR code / card is hidden.
@@ -190,7 +194,10 @@ so both people share one clock. If the receiver drops out, both channels reconne
 | Everything that was said (who, what, when, confidence) | `listener/transcripts/<session>.jsonl` |
 | Every word decision (shown or not, style, size, why; Claude's answers) | `bridge/logs/session-<time>.jsonl` |
 | Check a session: lost audio, delays, same mic twice | `python listener/report.py` |
-| Audio (only with `"listener_args": ["--record"]` in `config.json`) | `listener/recordings/<session>/` |
+| Audio: one WAV per condition and person, only from Play until the time is up (pauses left out) | `listener/recordings/<session>/P07-1-C2-A.wav`, `...-B.wav` |
+
+**For the team: [DATA.md](DATA.md)** explains which files belong to one conversation, how the times fit together,
+and what to do with the audio after each session.
 
 Transcripts, logs and recordings stay on the laptop. In Claude mode the text of each sentence is also sent to
 Anthropic's API. Mention all of this in the participants' consent form.
@@ -211,13 +218,16 @@ Created by the setup; can be edited:
                "calibration": {"offsets": {"A": 0.0, "B": 1.5}, "crosstalk_margin": 6.0, "quality": "good"}}
   },
   "screens": 2,
-  "listener_args": ["--record"],
+  "record": "conditions",
+  "listener_args": [],
   "bridge_args": ["--mode", "final", "--size-scale", "1.3"],
   "display_port": 8765,
   "listener_port": 8766
 }
 ```
-`listener_args` / `bridge_args` take any option from the modules' READMEs.
+`record`: `"conditions"` (default) = audio only while a condition runs, one file per condition and person;
+`"always"` = everything from start to stop (`A.wav`, `B.wav`); `false` = no audio. `listener_args` / `bridge_args` take any option from the
+modules' READMEs.
 `setup` = the setup used last time; `channel` 0/1 = left/right channel of a stereo receiver (missing = whole device);
 `nth` tells two identical devices apart. A `config.json` from before December 2026 (with `mics` at the top) is
 taken over automatically as the `legacy` setup, calibration included.

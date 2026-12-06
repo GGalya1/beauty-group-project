@@ -257,6 +257,190 @@ def drop_oldest_put(q: queue.Queue, item) -> None:
 
 
 
+def rel_path(path: Path | None) -> str | None:
+    """Path as the team sees it in the project folder, e.g. listener/recordings/20261206-160012."""
+    if path is None:
+        return None
+    try:
+        return path.resolve().relative_to(HERE.parent).as_posix()
+    except ValueError:
+        return str(path)
+
+
+class Recorder:
+    """Saves one person's microphone as WAV WITHOUT gaps.
+
+    It is fed directly by the sound card callback, i.e. BEFORE the recogniser's queue - that queue drops audio when
+    the computer is too slow (words on the screen 5 s late are useless), the recording must not. Writing happens in
+    its own thread; the callback only puts the block into a queue. Commands go through the same queue, so a
+    recording starts / stops exactly at the block where the command arrived.
+
+    mode "always":     one file from start to stop of the program: A.wav
+    mode "conditions": only between start() and stop() - the bridge sends them when a study condition begins and
+                       ends (Play / time is up). One file per condition and person: P07-1-C2-A.wav.
+                       pause() / resume() leave the paused time out of the file.
+
+    Next to every WAV: a .json with the "segments" of the file - each segment is a stretch of continuous audio with
+    the wall-clock time of its first sample (a new segment after a pause or a receiver dropout).
+    The WAV header is updated with every block, so the file is usable even if the program is killed."""
+
+    CLOCK_WINDOW_S = 30.0      # start time of a segment = least delayed block of its first 30 s
+    SAVE_EVERY_S = 10.0        # the .json is rewritten this often
+
+    def __init__(self, folder: Path, speaker: str, emit, always: bool):
+        self.folder, self.speaker, self.emit, self.always = folder, speaker, emit, always
+        self.q: queue.Queue = queue.Queue()               # unbounded: writing a WAV is much faster than real time
+        self.thread = threading.Thread(target=self._run, daemon=True, name=f"record-{speaker}")
+        self.thread.start()
+
+    # ---- from the audio source (sound card thread / channel thread)
+    def open(self, rate: int, device: str) -> None:
+        self.q.put(("open", rate, device))
+
+    def write(self, data: bytes, arrived: float) -> None:
+        self.q.put(("data", data, arrived))
+
+    def close(self) -> None:
+        """The stream stopped (dropout, end): the file stays open, the next audio starts a new segment."""
+        self.q.put(("close",))
+
+    # ---- from the experimenter (bridge -> listener), mode "conditions"
+    def start(self, name: str, info: dict) -> None:
+        self.q.put(("start", name, info))
+
+    def pause(self) -> None:
+        self.q.put(("pause",))
+
+    def resume(self) -> None:
+        self.q.put(("resume",))
+
+    def stop(self) -> None:
+        self.q.put(("stop",))
+
+    def finish(self, timeout: float = 5.0) -> None:
+        """Program end: write what is left and close the file."""
+        self.q.put(("quit",))
+        self.thread.join(timeout)
+
+    # ---- the writer thread
+    def _run(self) -> None:
+        rate, device = 0, ""
+        armed, name, info = self.always, None, {}
+        w = meta = seg = None
+        frames, t_saved = 0, 0.0
+
+        def finalize():
+            nonlocal w, meta, seg
+            if w is not None:
+                w.close()
+                self._save(meta, frames, done=True)
+                say(f"[{self.speaker}] recording {meta['file']} closed ({frames / meta['sample_rate'] / 60:.1f} min)")
+            w = meta = seg = None
+
+        while True:
+            item = self.q.get()
+            kind = item[0]
+            if kind == "open":
+                _, new_rate, device = item
+                if w is not None and new_rate != rate:
+                    finalize()                       # other sample rate: cannot continue in the same WAV
+                rate, seg = new_rate, None
+            elif kind == "close":
+                seg = None
+            elif kind == "start":
+                finalize()
+                _, name, info = item
+                armed = True
+            elif kind == "pause":
+                armed, seg = False, None
+                if w is not None:
+                    self._save(meta, frames, done=False)
+            elif kind == "resume":
+                armed = self.always or name is not None
+            elif kind == "stop":
+                finalize()
+                armed, name, info = self.always, None, {}
+            elif kind == "quit":
+                finalize()
+                return
+            elif kind == "data" and armed and rate:
+                _, data, arrived = item
+                if w is None:
+                    w, meta = self._new_file(rate, device, name, info)
+                    frames, t_saved = 0, 0.0
+                    if w is None:                    # could not create the file
+                        armed = False
+                        continue
+                if seg is None:
+                    seg = {"wav_from_s": round(frames / rate, 3), "started_unix": None, "_t_first": arrived,
+                           "_frames": 0}
+                    meta["segments"].append(seg)
+                n = len(data) // 2
+                frames += n
+                seg["_frames"] += n
+                est = arrived - seg["_frames"] / rate       # when the segment's first sample was recorded
+                if seg["started_unix"] is None or (arrived - seg["_t_first"] < self.CLOCK_WINDOW_S
+                                                   and est < seg["started_unix"]):
+                    seg["started_unix"] = est
+                w.writeframes(data)
+                if seg["_frames"] == n or arrived - t_saved >= self.SAVE_EVERY_S:
+                    t_saved = arrived
+                    self._save(meta, frames, done=False)
+
+    def _new_file(self, rate: int, device: str, name: str | None, info: dict):
+        base = f"{name}-{self.speaker}" if name else self.speaker
+        stem, k = base, 1
+        while (self.folder / f"{stem}.wav").exists():         # never overwrite a recording
+            k += 1
+            stem = f"{base}-part{k}" if not name else f"{base}-take{k}"
+        path = self.folder / f"{stem}.wav"
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            w = wave.open(str(path), "wb")
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+        except OSError as e:
+            say(f"[{self.speaker}] RECORDING FAILED: {e}")
+            self.emit({"type": "warning", "code": "recording_failed", "speaker": self.speaker,
+                       "message": f"Audio of {self.speaker} is NOT recorded: {e}", "time": round(time.time(), 3)})
+            return None, None
+        meta = {"speaker": self.speaker, "file": path.name, "name": name, **(info or {}), "device": device,
+                "sample_rate": rate, "channels": 1, "sample_width_bytes": 2, "segments": [],
+                "_json": self.folder / f"{stem}.json"}
+        say(f"[{self.speaker}] recording to {path}")
+        self.emit({"type": "recording", "speaker": self.speaker, "file": path.name, "name": name,
+                   "time": round(time.time(), 3)})
+        return w, meta
+
+    def _save(self, meta: dict, frames: int, done: bool) -> None:
+        rate = meta["sample_rate"]
+        segs = []
+        for i, s in enumerate(meta["segments"]):
+            nxt = meta["segments"][i + 1]["wav_from_s"] if i + 1 < len(meta["segments"]) else frames / rate
+            start = s["started_unix"]
+            segs.append({"wav_from_s": s["wav_from_s"], "duration_s": round(nxt - s["wav_from_s"], 2),
+                         "started_unix": round(start, 3) if start else None,
+                         "started": (dt.datetime.fromtimestamp(start).astimezone().isoformat(timespec="milliseconds")
+                                     if start else None)})
+        rec = {k: v for k, v in meta.items() if not k.startswith("_") and k != "segments"}
+        first = segs[0] if segs else {}
+        rec.update(started_unix=first.get("started_unix"), started=first.get("started"), frames=frames,
+                   duration_s=round(frames / rate, 2), segments=segs, complete=done)
+        try:
+            meta["_json"].write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+
+def attach_recorder(source, recorder: "Recorder") -> None:
+    """Give a microphone source its recorder (SplitMicSource: the shared stereo device records each channel)."""
+    if isinstance(source, SplitMicSource):
+        source.shared.recorders[source.channel] = recorder
+    else:
+        source.recorder = recorder
+
+
 class MicSource:
     kind = "mic"
 
@@ -269,6 +453,7 @@ class MicSource:
         self._q: queue.Queue | None = None
         self._est: collections.deque = collections.deque(maxlen=int(30 / BLOCK_S))
         self._lock = threading.Lock()
+        self.recorder: Recorder | None = None
 
     def backlog(self) -> float:
         """Seconds of audio waiting for the recogniser (about 0 = keeping up with real time)."""
@@ -292,15 +477,23 @@ class MicSource:
             self._est.clear()
         pos = [0]
 
+        rec = self.recorder
+
         def callback(indata, frames, t, status):
             if status.input_overflow:
                 self.overflows += 1
             start = pos[0]
             pos[0] += frames
+            now = time.time()
             with self._lock:  # when sample 0 must have been recorded, judging by this block's arrival
-                self._est.append(time.time() - pos[0] / self.rate)
-            drop_oldest_put(q, (bytes(indata), start))
+                self._est.append(now - pos[0] / self.rate)
+            data = bytes(indata)
+            if rec is not None:
+                rec.write(data, now)           # the recording gets EVERY block, even if recognition falls behind
+            drop_oldest_put(q, (data, start))
 
+        if rec is not None:
+            rec.open(self.rate, self.label)
         try:
             with sd.RawInputStream(samplerate=self.rate, blocksize=int(self.rate * BLOCK_S),
                                    device=self.device, channels=1, dtype="int16", callback=callback):
@@ -320,6 +513,8 @@ class MicSource:
                     yield block, start
         finally:
             self._q = None
+            if rec is not None:
+                rec.close()
 
 
 class SharedInput:
@@ -346,6 +541,7 @@ class SharedInput:
         self.overflows = 0
         self.generation = 0        # +1 every time the stream is closed; blocks of an old stream are not used
         self.queues: dict[int, queue.Queue] = {}
+        self.recorders: dict[int, Recorder] = {}   # channel -> recorder (with --record)
         self._lock = threading.Lock()          # open / close / users. NEVER taken in the audio callback:
         self._est_lock = threading.Lock()      # stream.stop() waits for the callback, that would deadlock
         self._est: collections.deque = collections.deque(maxlen=int(30 / BLOCK_S))
@@ -381,19 +577,26 @@ class SharedInput:
         self._pos = 0
         with self._est_lock:
             self._est.clear()
-        nch, queues, gen = self.nch, dict(self.queues), self.generation
+        nch, queues, gen, recorders = self.nch, dict(self.queues), self.generation, dict(self.recorders)
 
         def callback(indata, frames, t, status):
             if status.input_overflow:
                 self.overflows += 1
             start = self._pos
             self._pos += frames
+            now = time.time()
             with self._est_lock:
-                self._est.append(time.time() - self._pos / self.rate)
+                self._est.append(now - self._pos / self.rate)
             a = array("h")
             a.frombytes(bytes(indata))
             for ch, q in queues.items():                # interleaved L R L R ... -> one mono block per channel
-                drop_oldest_put(q, (a[ch::nch].tobytes(), start, gen))
+                mono = a[ch::nch].tobytes()
+                if ch in recorders:
+                    recorders[ch].write(mono, now)      # every block, even if recognition falls behind
+                drop_oldest_put(q, (mono, start, gen))
+
+        for ch, rec in recorders.items():
+            rec.open(self.rate, f"{self.label} [{channel_name(ch)}]")
 
         stream = sd.RawInputStream(samplerate=self.rate, blocksize=int(self.rate * BLOCK_S), device=self.device,
                                    channels=self.nch, dtype="int16", callback=callback)
@@ -408,6 +611,8 @@ class SharedInput:
             except Exception:  # noqa: BLE001 - an unplugged device may fail to close; it is gone anyway
                 pass
             self._stream = None
+            for rec in self.recorders.values():
+                rec.close()                             # after a dropout the next part gets its own start time
         self.generation += 1
 
     def acquire(self, ch: int) -> int:
@@ -563,10 +768,10 @@ class FileSource:
 #  One channel = one speaker = one audio source + its own recognizer, in its own thread
 # ============================================================================
 class Channel(threading.Thread):
-    def __init__(self, name, source, model, cfg, emit, levels: Levels, stop: threading.Event, record_dir):
+    def __init__(self, name, source, model, cfg, emit, levels: Levels, stop: threading.Event):
         super().__init__(daemon=True, name=f"channel-{name}")
         self.name_, self.source, self.model, self.cfg = name, source, model, cfg
-        self.emit, self.levels, self.stop, self.record_dir = emit, levels, stop, record_dir
+        self.emit, self.levels, self.stop = emit, levels, stop
         self.offset = getattr(cfg, "offsets", {}).get(name, 0.0)   # calibration correction, dB
         self.vad = Vad(getattr(cfg, "vad_margin", 8.0))
         self.n_utt = 0
@@ -618,24 +823,9 @@ class Channel(threading.Thread):
                 pass
         return rec
 
-    def _open_recording(self, rate):
-        if not self.record_dir:
-            return None
-        self.record_dir.mkdir(parents=True, exist_ok=True)
-        path, k = self.record_dir / f"{self.name_}.wav", 1
-        while path.exists():
-            k += 1
-            path = self.record_dir / f"{self.name_}-part{k}.wav"
-        w = wave.open(str(path), "wb")
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        say(f"[{self.name_}] recording to {path}")
-        return w
-
     def _run_once(self):
         src = self.source
-        rec = recording = None
+        rec = None
         started = False
         t = time.time()
         self.utt = None
@@ -650,7 +840,6 @@ class Channel(threading.Thread):
                 if not started:
                     started = True
                     self._status("listening")
-                    recording = self._open_recording(src.rate)
                     if self.model is not None:
                         rec = self._make_recognizer(src.rate)
 
@@ -663,8 +852,6 @@ class Channel(threading.Thread):
                         self._final(json.loads(rec.FinalResult()), src.t0 + self.next_frame / src.rate,
                                     ended_by="audio_lost")
                         self.gaps.append((self.fed, lost))
-                    if recording:
-                        recording.writeframes(b"\0\0" * lost)   # keeps the recording in step with real time
                 self.next_frame = frame + n
                 t = src.t0 + self.next_frame / src.rate         # wall-clock time at the end of this block
 
@@ -675,8 +862,6 @@ class Channel(threading.Thread):
                 if speech and self.levels.louder_elsewhere(self.name_, mid, raw + self.offset,
                                                            self.cfg.crosstalk_margin):
                     speech = False   # only the other person, heard through our mic: our own utterance may end
-                if recording:
-                    recording.writeframes(block)
                 self._stats(t)
                 if rec is None:
                     continue
@@ -698,8 +883,6 @@ class Channel(threading.Thread):
             if rec is not None:  # end of file or shutting down: flush the last words
                 self._final(json.loads(rec.FinalResult()), t, ended_by="stop")
         finally:
-            if recording:
-                recording.close()
             self.levels.close(self.name_)
 
     # -------------------------------------------------------------- when does an utterance end?
@@ -897,6 +1080,10 @@ class Hub:
         self.started = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         self.file = open(transcript, "a", encoding="utf-8") if transcript else None
         self.transcript = transcript
+        self.record_dir: Path | None = None   # set by run() with --record
+        self.recorders: list = []             # set by run() with --record
+        self.record_mode: str | None = None   # "always" / "conditions" / None (no recording)
+        self.record = {"state": "off" if not args.record else "idle", "name": None}   # sent to every client
         self.lost_seen: dict[str, float] = {}
         self.warned: set = set()
         self.warnings: list[dict] = []
@@ -904,7 +1091,8 @@ class Hub:
     def hello(self) -> dict:
         return {"type": "hello", "schema": SCHEMA_VERSION, "session": self.session, "started": self.started,
                 "model": self.args.model or self.args.model_name, "channels": list(self.channels.values()),
-                "warnings": self.warnings}
+                "transcript": rel_path(self.transcript), "recordings": rel_path(self.record_dir),
+                "record": self.record, "warnings": self.warnings}
 
     def publish(self, ev: dict) -> None:
         self.seq += 1
@@ -959,6 +1147,45 @@ class Hub:
         elif kind == "warning":
             say("\n" + "!" * 70 + f"\n  WARNING: {ev['message']}\n" + "!" * 70)
 
+    # ---------------- commands from clients: recording per study condition ----------------
+    def on_client_message(self, msg: dict) -> None:
+        """{"cmd": "record", "action": "start", "name": "P07-1-C2", "info": {...}} / "pause" / "resume" / "stop".
+        Sent by the bridge when a condition starts, is paused / continued, and ends. Answered to ALL clients with
+        {"type": "record", "state": "recording" | "paused" | "idle" | "off", "name": ...} (the panel shows it)."""
+        if msg.get("cmd") != "record":
+            return
+        action = msg.get("action")
+        if self.record_mode != "conditions":
+            if action == "start":
+                say("[record] the bridge asked to record, but the listener was started "
+                    + ("without --record" if not self.record_mode else "with --record always (records everything)"))
+            self.publish({"type": "record", "state": self.record["state"], "name": self.record["name"],
+                          "action": action, "time": round(time.time(), 3)})
+            return
+        if action == "start":
+            name = re.sub(r"[^\w-]+", "_", str(msg.get("name") or "recording")).strip("_")[:60] or "recording"
+            info = msg.get("info") if isinstance(msg.get("info"), dict) else {}
+            for r in self.recorders:
+                r.start(name, info)
+            self.record = {"state": "recording", "name": name}
+            say(f"[record] START {name}")
+        elif action == "pause" and self.record["state"] == "recording":
+            for r in self.recorders:
+                r.pause()
+            self.record = {**self.record, "state": "paused"}
+            say(f"[record] paused {self.record['name']}")
+        elif action == "resume" and self.record["state"] == "paused":
+            for r in self.recorders:
+                r.resume()
+            self.record = {**self.record, "state": "recording"}
+            say(f"[record] continues {self.record['name']}")
+        elif action == "stop" and self.record["state"] in ("recording", "paused"):
+            for r in self.recorders:
+                r.stop()
+            say(f"[record] STOP {self.record['name']}")
+            self.record = {"state": "idle", "name": None}
+        self.publish({"type": "record", **self.record, "action": action, "time": round(time.time(), 3)})
+
     # ---------------- networking (standard library only) ----------------
     def broadcast(self, ev: dict) -> None:
         if not self.clients:
@@ -1006,7 +1233,7 @@ class Hub:
         await writer.drain()
         self.clients.add(writer)
         try:
-            while True:  # ignore what clients send, except close / ping
+            while True:  # clients only send commands {"cmd": "record", ...} (the bridge), close and ping
                 head = await reader.readexactly(2)
                 opcode, masked, n = head[0] & 0x0F, head[1] & 0x80, head[1] & 0x7F
                 if n == 126:
@@ -1021,6 +1248,13 @@ class Hub:
                     break
                 if opcode == 0x9:
                     writer.write(self._frame(0xA, payload))
+                elif opcode == 0x1:
+                    try:
+                        msg = json.loads(payload.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(msg, dict):
+                        self.on_client_message(msg)
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
         finally:
@@ -1131,6 +1365,12 @@ MONITOR_HTML = r"""<!doctype html>
   #phase { font-size:14px; min-width:0; } #phase small { display:block; color:var(--dim); font-size:12px; }
   #timerbox.alert { background:#3a1d17; }
   #sbtns { flex:none; margin-left:auto; display:flex; gap:8px; }
+  #rec { font:600 13px system-ui,sans-serif; padding:6px 10px; border-radius:6px; border:1px solid var(--line);
+         color:var(--faint); white-space:nowrap; }
+  #rec.on { color:#fff; background:#b3261e; border-color:#b3261e; }
+  #rec.on::first-letter { animation:blink 1.2s steps(2) infinite; }
+  #rec.paused { color:#111; background:var(--warn); border-color:var(--warn); }
+  #rec.bad { color:#fff; background:var(--bad); border-color:var(--bad); animation:blink .8s steps(2) infinite; }
   #play { background:var(--ok) !important; border-color:var(--ok) !important; color:#fff !important; font-size:15px !important;
           padding:10px 18px !important; }
 </style></head>
@@ -1147,6 +1387,7 @@ MONITOR_HTML = r"""<!doctype html>
     <div id="orderbox"><div id="order"></div>
       <button id="shuffle" title="Random order of C0 / C1 / C2 (only before the first Play)">Shuffle</button></div></div>
   <div id="timerbox"><div id="timer">5:00</div><div id="phase">bridge not running</div></div>
+  <div id="rec" title="Audio recording (done by the listener, one WAV per condition and person)">audio: –</div>
   <div id="sbtns">
     <button id="play" title="Start the next condition (or continue a paused one)">▶ Play</button>
     <button id="spause" title="Stop the timer of the running condition; no words are shown while paused">Pause</button>
@@ -1157,6 +1398,7 @@ MONITOR_HTML = r"""<!doctype html>
 <script>
 (() => {
   const cols = {}, utts = {}, warned = new Set();
+  let recState = null, renderRec = () => {};     // audio recording, reported by the listener (see below)
   const $ = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
   const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
 
@@ -1212,9 +1454,12 @@ MONITOR_HTML = r"""<!doctype html>
     const ws = new WebSocket(`ws://${location.host}`);
     const conn = document.getElementById('conn');
     ws.onopen = () => { conn.textContent = 'connected'; conn.className = 'on'; };
-    ws.onclose = () => { conn.textContent = 'disconnected – retrying'; conn.className = ''; setTimeout(connect, 1500); };
+    ws.onclose = () => { conn.textContent = 'disconnected – retrying'; conn.className = ''; recState = null; renderRec();
+                         setTimeout(connect, 1500); };
     ws.onmessage = m => {
       const ev = JSON.parse(m.data);
+      if (ev.type === 'record') { recState = ev; renderRec(); }
+      if (ev.type === 'hello') { recState = ev.record || null; renderRec(); }
       if (ev.type === 'hello') {
         document.getElementById('sess').textContent = 'session ' + ev.session;
         document.getElementById('model').textContent = ev.model || '';
@@ -1282,12 +1527,29 @@ MONITOR_HTML = r"""<!doctype html>
   const playBtn = document.getElementById('play'), pauseBtn = document.getElementById('spause');
   const resetBtn = document.getElementById('sreset'), shuffleBtn = document.getElementById('shuffle');
   let ses = null, endsAt = 0;                       // endsAt: performance.now() at which the running condition ends
+  let phaseSince = 0;                               // performance.now() when the phase last changed
+  const recEl = document.getElementById('rec');
+  renderRec = () => {
+    const st = recState && recState.state, running = ses && ses.phase === 'running';
+    let text = 'audio: listener offline', cls = '';
+    if (st === 'recording') { text = '● REC ' + (recState.name || ''); cls = 'on'; }
+    else if (st === 'paused') { text = '❚❚ REC paused'; cls = 'paused'; }
+    else if (st === 'off') text = 'audio recording off';
+    else if (st === 'idle') text = '○ not recording';
+    // a running condition must be recorded (unless recording is switched off on purpose)
+    if (running && st !== 'recording' && st !== 'off' && performance.now() - phaseSince > 2500) {
+      text = '⚠ AUDIO NOT RECORDING'; cls = 'bad';
+    }
+    if (recEl.textContent !== text) recEl.textContent = text;
+    recEl.className = cls;
+  };
   const fmt = s => { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
   const nameOf = c => c + ' ' + (ses.names[c] || '');
   const sendSession = (action, extra) => sendBridge({ cmd: 'session', action, ...extra });
 
   function showSession(s) {
     const before = ses && ses.phase;
+    if (before !== s.phase) phaseSince = performance.now();
     ses = s;
     endsAt = performance.now() + s.remaining * 1000;
     if (document.activeElement !== sidEl) sidEl.value = s.session_id || '';
@@ -1335,6 +1597,7 @@ MONITOR_HTML = r"""<!doctype html>
   }
 
   function tick() {
+    renderRec();
     if (!ses) return;
     const running = ses.phase === 'running';
     const left = running ? (endsAt - performance.now()) / 1000 : ses.remaining;
@@ -1583,15 +1846,24 @@ async def run(args) -> None:
     stop = threading.Event()
     emit = lambda ev: loop.call_soon_threadsafe(hub.publish, ev)  # noqa: E731  (threads -> event loop)
 
-    channels = []
+    channels, recorders = [], []
     t0, clock = time.time(), FileClock()
     for name, dev in parse_specs(args.mic, "--mic"):
-        channels.append(Channel(name, make_mic_source(dev), model, args, emit, levels, stop, record_dir))
+        src = make_mic_source(dev)
+        if record_dir:
+            recorders.append(Recorder(record_dir, name, emit, always=args.record == "always"))
+            attach_recorder(src, recorders[-1])
+        channels.append(Channel(name, src, model, args, emit, levels, stop))
     for name, path in parse_specs(args.file, "--file"):
         if not Path(path).is_file():
             sys.exit(f"--file {name}={path}: file not found")
         channels.append(Channel(name, FileSource(path, t0, not args.fast, clock, name), model, args, emit,
-                                levels, stop, record_dir))
+                                levels, stop))
+    if record_dir and not recorders:
+        record_dir = None                     # --file: the audio already is a file, nothing to record
+    hub.record_dir, hub.recorders = record_dir, recorders
+    hub.record_mode = args.record if record_dir else None
+    hub.record = {"state": "recording" if hub.record_mode == "always" else "idle" if record_dir else "off", "name": None}
 
     host = "localhost" if args.host in ("127.0.0.1", "0.0.0.0") else args.host
     say("=" * 66)
@@ -1600,7 +1872,8 @@ async def run(args) -> None:
     if transcript:
         say(f" Transcript:     {transcript}")
     if record_dir:
-        say(f" Recordings:     {record_dir}")
+        say(f" Recordings:     {record_dir}"
+            + ("  (only while a condition runs)" if args.record == "conditions" else ""))
     say(" Meter mode: speak into each mic - '*' marks the loudest channel." if args.meter else " Ctrl+C to stop")
     say("=" * 66)
     hub.publish({"type": "session", "session": session, "started": hub.started,
@@ -1622,6 +1895,8 @@ async def run(args) -> None:
         stop.set()
         for ch in channels:
             ch.join(timeout=3)
+        for r in recorders:
+            r.finish()                    # write the rest, close the WAV files, final .json
         await asyncio.sleep(0.1)          # deliver events queued by the threads
         level_task.cancel()
         server.close()
@@ -1675,7 +1950,10 @@ def main() -> None:
     out.add_argument("--json", action="store_true", help="print events as JSON lines to stdout (for piping)")
     out.add_argument("--show-partials", action="store_true", help="also print words while they are being spoken")
     out.add_argument("--log-partials", action="store_true", help="also save partial results in the transcript")
-    out.add_argument("--record", action="store_true", help="save each microphone as a WAV file in recordings/")
+    out.add_argument("--record", nargs="?", const="always", choices=["always", "conditions"],
+                     help="save each microphone as WAV in recordings/<session>/. --record (= always): everything from"
+                          " start to stop; --record conditions: only while a study condition runs (the bridge sends"
+                          " start / stop), one file per condition")
     out.add_argument("--no-save", action="store_true", help="don't write transcripts/<session>.jsonl")
     args = ap.parse_args()
 

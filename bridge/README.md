@@ -274,7 +274,10 @@ console commands, test mode, start and stop through `start.py`.
   sends `{"cmd":"session","phase":"setup"|"running"|"paused"|"break"|"finished","order":[...],"index":0,
   "condition":"C2","next":"C0","remaining":287.4,"duration":300,"session_id":"P07",...}`; the panel counts the
   timer down itself. The timer runs in the bridge (`Session` class, `Bridge.session_*`): at the end it logs
-  `condition_end`, clears the screens and shows the survey QR code. `Bridge.show()` lets words through only while
+  `condition_end`, clears the screens and shows the survey QR code. It also tells the listener to record:
+  `{"cmd":"record","action":"start","name":"P07-1-C2","info":{...}}` at Play, `pause` / `resume`, `stop` at the end
+  (a short WebSocket connection to `--listener`; if the listener restarts during a condition, the bridge sends them
+  again). `Bridge.show()` lets words through only while
   a C1 condition is running (before the first Play: always, as before).
 - Files in the display folder are served at the top level: `http://localhost:8765/survey-qr.png`,
   `/card-text.txt` (png, jpg, jpeg, svg, webp, gif, txt; no subfolders).

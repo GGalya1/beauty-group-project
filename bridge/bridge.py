@@ -121,6 +121,26 @@ async def ws_client_messages(url: str):
         writer.close()
 
 
+async def ws_send(url: str, obj: dict, timeout: float = 3.0) -> None:
+    """Opens a WebSocket, sends one message, closes it (commands to the listener: start / stop recording)."""
+    u = urllib.parse.urlparse(url)
+    host, port = u.hostname or "localhost", u.port or 80
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode()
+        writer.write((f"GET {u.path or '/'} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+                      f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise ConnectionError(f"{url} is not a WebSocket server")
+        writer.write(ws_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"), mask=True))
+        writer.write(ws_frame(0x8, b"", mask=True))
+        await writer.drain()
+    finally:
+        writer.close()
+
+
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".svg": "image/svg+xml",
                ".webp": "image/webp", ".gif": "image/gif", ".txt": "text/plain; charset=utf-8"}
 OVERLAYS = {"survey": "survey QR code", "card": "'read the next question from the card'"}
@@ -293,6 +313,9 @@ class Bridge:
         self.typed = 0
         self.quit = asyncio.Event()
         self.session = Session(args.condition_minutes * 60)
+        self.listener_session: str | None = None
+        self.record_cmds: list[dict] = []      # record commands of the running condition (sent again if the
+                                               # listener restarts in the middle of it)
         screens.on_command = self.on_command
         screens.control_state = self.session.state
 
@@ -318,6 +341,15 @@ class Bridge:
         if kind == "hello":
             mics = ", ".join(f"{c['speaker']}={c['device']}" for c in ev.get("channels", []))
             say(f"[listener] connected: session {ev.get('session')}" + (f" ({mics})" if mics else ""))
+            self.log(event="listener", session=ev.get("session"), transcript=ev.get("transcript"),
+                     recordings=ev.get("recordings"), record=ev.get("record"))
+            restarted = self.listener_session not in (None, ev.get("session"))
+            self.listener_session = ev.get("session")
+            if restarted:                          # a NEW listener during a condition: record the rest of it
+                for cmd in self.record_cmds:
+                    self.send_record(cmd, again=True)
+            if ev.get("recordings"):
+                say(f"[listener] audio recorded to {ev['recordings']}/")
         elif kind == "partial" and self.args.mode == "live":
             toks = tokenize(" ".join(ev.get("words", [])[:ev.get("stable", 0)]))
             self.process(ev, toks, None, complete=False)
@@ -488,6 +520,23 @@ class Bridge:
         elif cmd == "session":
             self.session_command(msg)
 
+    # ---------------- audio recording per condition (the listener records, the bridge says when) ----------------
+    def send_record(self, cmd: dict, again: bool = False) -> None:
+        if self.args.type:
+            return                                     # test mode: no listener, nothing is recorded
+        if not again:
+            self.record_cmds = [] if cmd["action"] == "stop" else self.record_cmds + [cmd]
+        msg = {"cmd": "record", **cmd}
+
+        async def go():
+            try:
+                await ws_send(self.args.listener, msg)
+            except (OSError, ConnectionError, asyncio.TimeoutError, EOFError) as e:
+                say(f"[record] WARNING: could not tell the listener to {cmd['action']} the recording"
+                    f" ({type(e).__name__}) - is it running?")
+                self.log(event="record_error", action=cmd["action"], error=f"{type(e).__name__}: {e}")
+        asyncio.get_running_loop().create_task(go())
+
     # ---------------- study session: conditions C0 / C1 / C2 + timer (session bar on the listener page) ----------
     def send_session(self) -> None:
         self.screens.send_control(self.session.state())
@@ -532,6 +581,7 @@ class Bridge:
             ses.ends_at = time.monotonic() + ses.left
             ses.timer = asyncio.get_running_loop().call_later(ses.left, self.session_time_up)
             self.log(event="condition_resume", index=ses.index + 1, remaining=round(ses.left, 1))
+            self.send_record({"action": "resume"})
             say(f"[session] {ses.condition} continues ({ses.left:.0f} s left)")
             return
         if ses.phase not in ("setup", "break"):
@@ -543,8 +593,13 @@ class Bridge:
         ses.ends_at = time.monotonic() + ses.duration
         ses.timer = asyncio.get_running_loop().call_later(ses.duration, self.session_time_up)
         cond = ses.condition
+        rec_name = "-".join(x for x in (ses.session_id, str(ses.index + 1), cond) if x)   # P07-1-C2
+        self.send_record({"action": "start", "name": rec_name,
+                          "info": {"session_id": ses.session_id, "condition": cond, "index": ses.index + 1,
+                                   "order": ses.order}})
         self.log(event="condition_start", condition=cond, name=CONDITIONS[cond], index=ses.index + 1,
-                 of=len(ses.order), order=ses.order, session_id=ses.session_id, duration_s=ses.duration)
+                 of=len(ses.order), order=ses.order, session_id=ses.session_id, duration_s=ses.duration,
+                 recording=rec_name)
         say(f"[session] condition {ses.index + 1}/{len(ses.order)}: {cond} {CONDITIONS[cond]}"
             f" - {ses.duration / 60:g} min" + ("  (NOT IMPLEMENTED YET: empty screens)" if cond in NOT_IMPLEMENTED else ""))
 
@@ -557,6 +612,7 @@ class Bridge:
             ses.timer.cancel()
         ses.phase = "paused"
         self.log(event="condition_pause", index=ses.index + 1, remaining=round(ses.left, 1))
+        self.send_record({"action": "pause"})
         say(f"[session] {ses.condition} PAUSED ({ses.left:.0f} s left) - no words until Play")
 
     def session_time_up(self) -> None:
@@ -565,6 +621,7 @@ class Bridge:
             return
         cond = ses.condition
         self.log(event="condition_end", condition=cond, index=ses.index + 1, reason="time_up")
+        self.send_record({"action": "stop"})
         ses.timer = None
         ses.phase = "finished" if ses.next_condition is None else "break"
         self.screens.send({"cmd": "clear"})
@@ -586,6 +643,7 @@ class Bridge:
         if ses.phase in ("running", "paused"):
             self.log(event="condition_end", condition=ses.condition, index=ses.index + 1, reason="reset",
                      remaining=round(ses.remaining(), 1))
+            self.send_record({"action": "stop"})
         self.log(event="session_reset", session_id=ses.session_id, order=ses.order, started=ses.index + 1)
         ses.phase, ses.index = "setup", -1
         say("[session] reset - not started; the order can be changed again")
